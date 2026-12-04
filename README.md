@@ -23,3 +23,21 @@ https://burgahs.github.io/burg
 | Schedule | Home | My List |
 |---|---|---|
 | ![Schedule](IMG-20261204-WA2091.jpg) | ![Home](IMG-20261204-WA8398.jpg) | ![My List](IMG-20261204-WA2688.jpg) |
+## Why Burg?
+
+Burg is made simple, fast and clean. Everything you need, in one place.
+
+### 🎬 Watch Experience
+- **Smart Player** - Smooth playback with easy controls and highest quality.
+- **Subtitles & Dub** - English subtitles and Dub built-in, watch in your own way.
+- **Fast Servers** - Multiple built-in servers, so your show never stops or buffers.
+- **Episode Recap** - Missed the last episode? Get a quick recap and continue watching.
+
+### 🔍 Find Easily
+- **AI Search** - Search anything, AI will find it for you in seconds.
+- **Daily Schedule** - Never miss your favourite show, check what's coming next.
+- **My List** - Save your favourites and watch them anytime.
+
+### 👤 Your Account
+- **Google Login** - One-tap Google login, no long sign-up forms.
+- **AniList & MAL Sync** - Connect your AniList and
