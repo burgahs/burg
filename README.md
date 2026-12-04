@@ -40,4 +40,6 @@ Burg is made simple, fast and clean. Everything you need, in one place.
 
 ### 👤 Your Account
 - **Google Login** - One-tap Google login, no long sign-up forms.
-- **AniList & MAL Sync** - Connect your AniList and
+- **AniList & MAL Sync** - Connect your AniList and Mal
+- ### hear me out
+- nga just watch any movie or anime you want in next update I will add download option and few more new things
