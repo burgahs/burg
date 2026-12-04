@@ -1,0 +1,574 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Google-authenticated user account root record for BURG.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google account",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar URL",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing the authenticated user's verified email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "Personal My List anime/movie entry synced to the user's Google account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "titleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "poster": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Series", "Movie", "Tv Show"]
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "titleId", "title", "category", "addedAt"]
+    },
+    "ContinueProgressItem": {
+      "title": "ContinueProgressItem",
+      "description": "Per-title watch progress synced to the user's Google account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "titleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "episodeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "season": {
+          "type": "integer"
+        },
+        "episodeNumber": {
+          "type": "integer"
+        },
+        "totalEpisodes": {
+          "type": "integer"
+        },
+        "episodeTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "seriesTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "poster": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "watchedSeconds": {
+          "type": "integer"
+        },
+        "totalSeconds": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "titleId",
+        "episodeId",
+        "season",
+        "episodeNumber",
+        "watchedSeconds",
+        "totalSeconds",
+        "updatedAt"
+      ]
+    },
+    "DeveloperConfigRoot": {
+      "title": "DeveloperConfigRoot",
+      "description": "Developer-only Admin Panel root document restricted to verified mshabir3738@gmail.com Google account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "adminEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "adminEmail", "updatedAt"]
+    },
+    "DeveloperServerEntry": {
+      "title": "DeveloperServerEntry",
+      "description": "Custom playback server managed exclusively by the verified developer admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "link": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "id", "name", "link", "updatedAt"]
+    },
+    "AdsControlConfig": {
+      "title": "AdsControlConfig",
+      "description": "Developer-managed AdMob configuration (writable only by mshabir3738@gmail.com, readable by app clients when published).",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "enum": ["ads"]
+        },
+        "adsEnabled": {
+          "type": "boolean"
+        },
+        "adMobAppId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "bannerAdUnitId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "interstitialAdUnitId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "showOnHome": {
+          "type": "boolean"
+        },
+        "showOnPlayer": {
+          "type": "boolean"
+        },
+        "showOnSearch": {
+          "type": "boolean"
+        },
+        "customBannerImageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "customBannerClickUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "customBannerTitle": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "customInterstitialMediaUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "customInterstitialClickUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "adTagUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "adsterraEnabled": {
+          "type": "boolean"
+        },
+        "adsterraBannerKey": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "adsterraBannerHost": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "adsterraBannerWidth": {
+          "type": "integer",
+          "minimum": 160,
+          "maximum": 1200
+        },
+        "adsterraBannerHeight": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 600
+        },
+        "adsterraNativeScriptUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "adsterraNativeContainerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "adsterraDirectLinkUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "adsterraSocialBarUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "adsEnabled",
+        "adMobAppId",
+        "bannerAdUnitId",
+        "interstitialAdUnitId",
+        "showOnHome",
+        "showOnPlayer",
+        "showOnSearch",
+        "updatedAt"
+      ]
+    },
+    "ViewerProfileDoc": {
+      "title": "ViewerProfileDoc",
+      "description": "Named viewer profile belonging to a Google account with isolated watch history and progress.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "accent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatar": {
+          "type": "string",
+          "description": "Optional compressed gallery image data URL or avatar URL",
+          "maxLength": 45000
+        },
+        "preferredQuality": {
+          "type": "string",
+          "enum": ["1080p", "720p", "Auto"]
+        },
+        "autoplayNext": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "profileId",
+        "name",
+        "handle",
+        "accent",
+        "preferredQuality",
+        "autoplayNext",
+        "updatedAt"
+      ]
+    },
+    "ProfileWatchedEpisode": {
+      "title": "ProfileWatchedEpisode",
+      "description": "Watched episode history entry scoped to an individual viewer profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "episodeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "watchedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "profileId", "episodeId", "watchedAt"]
+    },
+    "DonationConfig": {
+      "title": "DonationConfig",
+      "description": "Publicly readable Donation / Support configuration managed exclusively by verified developer mshabir3738@gmail.com.",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "const": "donation"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "upiId": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "paypalUsername": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "kofiUsername": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "paymentLinkUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["INR", "USD"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "enabled",
+        "title",
+        "message",
+        "upiId",
+        "paypalUsername",
+        "paymentLinkUrl",
+        "currency",
+        "updatedAt"
+      ]
+    },
+    "AppUpdateConfig": {
+      "title": "AppUpdateConfig",
+      "description": "Publicly readable App Update release manifest managed exclusively by verified developer mshabir3738@gmail.com.",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "const": "appUpdate"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "latestVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "versionCode": {
+          "type": "integer"
+        },
+        "releaseNotes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "apkDownloadUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "forceUpdate": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "enabled",
+        "latestVersion",
+        "versionCode",
+        "releaseNotes",
+        "apkDownloadUrl",
+        "forceUpdate",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Google user root account profile."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII document holding user email."
+    },
+    "/users/{userId}/watchlist/{titleId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "User watchlist bookmarks."
+    },
+    "/users/{userId}/progress/{titleId}": {
+      "schema": { "$ref": "#/entities/ContinueProgressItem" },
+      "description": "User continue watching episode progress."
+    },
+    "/users/{userId}/viewerProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/ViewerProfileDoc" },
+      "description": "Custom-named viewer profiles for switching within a Google account."
+    },
+    "/users/{userId}/viewerProfiles/{profileId}/progress/{titleId}": {
+      "schema": { "$ref": "#/entities/ContinueProgressItem" },
+      "description": "Per-profile continue watching progress."
+    },
+    "/users/{userId}/viewerProfiles/{profileId}/watchlist/{titleId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "Per-profile My List bookmarks."
+    },
+    "/users/{userId}/viewerProfiles/{profileId}/history/{episodeId}": {
+      "schema": { "$ref": "#/entities/ProfileWatchedEpisode" },
+      "description": "Per-profile watched episodes history."
+    },
+    "/developerConfig/{configId}": {
+      "schema": { "$ref": "#/entities/DeveloperConfigRoot" },
+      "description": "Developer-only configuration root locked to mshabir3738@gmail.com."
+    },
+    "/developerConfig/{configId}/servers/{serverId}": {
+      "schema": { "$ref": "#/entities/DeveloperServerEntry" },
+      "description": "Developer-managed custom servers collection locked to mshabir3738@gmail.com."
+    },
+    "/publicConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AdsControlConfig" },
+      "description": "Publicly readable Ads Control ('ads'), Donation ('donation'), and App Update ('appUpdate') runtime configurations managed exclusively by verified developer mshabir3738@gmail.com."
+    }
+  }
+}

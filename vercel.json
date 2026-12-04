@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/[...path].ts": {
+      "maxDuration": 30,
+      "includeFiles": "{anivexa-api/**,src/server/**}"
+    }
+  },
+  "rewrites": [
+    { "source": "/auth/(.*)", "destination": "/api/[...path]?__burg_route=/auth/$1" },
+    { "source": "/stream/(.*)", "destination": "/api/[...path]?__burg_route=/stream/$1" },
+    { "source": "/watch/(.*)", "destination": "/api/[...path]?__burg_route=/watch/$1" },
+    { "source": "/episodes/(.*)", "destination": "/api/[...path]?__burg_route=/episodes/$1" },
+    { "source": "/map/(.*)", "destination": "/api/[...path]?__burg_route=/map/$1" },
+    { "source": "/captcha/(.*)", "destination": "/api/[...path]?__burg_route=/captcha/$1" },
+    { "source": "/((?!api/|auth/|stream/|watch/|episodes/|map/|captcha/|assets/|.*\\.[a-z0-9]+$).*)", "destination": "/index.html" }
+  ]
+}

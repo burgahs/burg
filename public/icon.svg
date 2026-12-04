@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="burgBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14151b" />
+      <stop offset="100%" stop-color="#09090b" />
+    </linearGradient>
+    <linearGradient id="burgAccent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff8a3d" />
+      <stop offset="100%" stop-color="#f47521" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#burgBg)" />
+  <rect x="8" y="8" width="496" height="496" rx="106" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="4" />
+  <!-- Geometric 'B' monogram -->
+  <path
+    d="M124 132 H244 C289 132 320 158 320 198 C320 223 306 242 284 251 C312 260 330 282 330 312 C330 356 296 382 248 382 H124 V132 Z M178 176 V234 H234 C254 234 266 223 266 205 C266 187 254 176 234 176 H178 Z M178 274 V338 H240 C262 338 276 326 276 306 C276 286 262 274 240 274 H178 Z"
+    fill="#ffffff"
+  />
+  <circle cx="378" cy="346" r="36" fill="url(#burgAccent)" />
+</svg>

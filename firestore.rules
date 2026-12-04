@@ -1,0 +1,731 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isDeveloperAdmin() {
+      return isVerifiedUser()
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'mshabir3738@gmail.com';
+    }
+
+    function userRootExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidDeveloperConfigRoot(data, configId) {
+      return data.keys().hasAll(['uid', 'adminEmail', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'adminEmail', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && configId == 'admin'
+        && data.adminEmail is string
+        && data.adminEmail.lower() == 'mshabir3738@gmail.com'
+        && data.adminEmail.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeveloperServerEntry(data, configId, serverId) {
+      return data.keys().hasAll(['uid', 'id', 'name', 'link', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'id', 'name', 'link', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && configId == 'admin'
+        && isValidId(data.id)
+        && data.id == serverId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.link is string
+        && data.link.size() >= 1
+        && data.link.size() <= 600
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdsControlConfig(data, configId) {
+      return data.keys().hasAll([
+          'configId',
+          'adsEnabled',
+          'adMobAppId',
+          'bannerAdUnitId',
+          'interstitialAdUnitId',
+          'showOnHome',
+          'showOnPlayer',
+          'showOnSearch',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'adsEnabled',
+          'adMobAppId',
+          'bannerAdUnitId',
+          'interstitialAdUnitId',
+          'showOnHome',
+          'showOnPlayer',
+          'showOnSearch',
+          'customBannerImageUrl',
+          'customBannerClickUrl',
+          'customBannerTitle',
+          'customInterstitialMediaUrl',
+          'customInterstitialClickUrl',
+          'adTagUrl',
+          'adsterraEnabled',
+          'adsterraBannerKey',
+          'adsterraBannerHost',
+          'adsterraBannerWidth',
+          'adsterraBannerHeight',
+          'adsterraNativeScriptUrl',
+          'adsterraNativeContainerId',
+          'adsterraDirectLinkUrl',
+          'adsterraSocialBarUrl',
+          'updatedAt'
+        ])
+        && configId == 'ads'
+        && data.configId == 'ads'
+        && data.adsEnabled is bool
+        && data.adMobAppId is string
+        && data.adMobAppId.size() <= 128
+        && data.bannerAdUnitId is string
+        && data.bannerAdUnitId.size() <= 128
+        && data.interstitialAdUnitId is string
+        && data.interstitialAdUnitId.size() <= 128
+        && data.showOnHome is bool
+        && data.showOnPlayer is bool
+        && data.showOnSearch is bool
+        && (!('customBannerImageUrl' in data) || (data.customBannerImageUrl is string && data.customBannerImageUrl.size() <= 500))
+        && (!('customBannerClickUrl' in data) || (data.customBannerClickUrl is string && data.customBannerClickUrl.size() <= 500))
+        && (!('customBannerTitle' in data) || (data.customBannerTitle is string && data.customBannerTitle.size() <= 80))
+        && (!('customInterstitialMediaUrl' in data) || (data.customInterstitialMediaUrl is string && data.customInterstitialMediaUrl.size() <= 500))
+        && (!('customInterstitialClickUrl' in data) || (data.customInterstitialClickUrl is string && data.customInterstitialClickUrl.size() <= 500))
+        && (!('adTagUrl' in data) || (data.adTagUrl is string && data.adTagUrl.size() <= 500))
+        && (!('adsterraEnabled' in data) || data.adsterraEnabled is bool)
+        && (!('adsterraBannerKey' in data) || (data.adsterraBannerKey is string && data.adsterraBannerKey.size() <= 64))
+        && (!('adsterraBannerHost' in data) || (data.adsterraBannerHost is string && data.adsterraBannerHost.size() <= 160))
+        && (!('adsterraBannerWidth' in data) || (data.adsterraBannerWidth is int && data.adsterraBannerWidth >= 160 && data.adsterraBannerWidth <= 1200))
+        && (!('adsterraBannerHeight' in data) || (data.adsterraBannerHeight is int && data.adsterraBannerHeight >= 50 && data.adsterraBannerHeight <= 600))
+        && (!('adsterraNativeScriptUrl' in data) || (data.adsterraNativeScriptUrl is string && data.adsterraNativeScriptUrl.size() <= 500))
+        && (!('adsterraNativeContainerId' in data) || (data.adsterraNativeContainerId is string && data.adsterraNativeContainerId.size() <= 128))
+        && (!('adsterraDirectLinkUrl' in data) || (data.adsterraDirectLinkUrl is string && data.adsterraDirectLinkUrl.size() <= 500))
+        && (!('adsterraSocialBarUrl' in data) || (data.adsterraSocialBarUrl is string && data.adsterraSocialBarUrl.size() <= 500))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDonationConfig(data, configId) {
+      return data.keys().hasAll([
+          'configId',
+          'enabled',
+          'title',
+          'message',
+          'upiId',
+          'paypalUsername',
+          'paymentLinkUrl',
+          'currency',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'enabled',
+          'title',
+          'message',
+          'upiId',
+          'paypalUsername',
+          'kofiUsername',
+          'paymentLinkUrl',
+          'currency',
+          'updatedAt'
+        ])
+        && configId == 'donation'
+        && data.configId == 'donation'
+        && data.enabled is bool
+        && data.title is string
+        && data.title.size() <= 80
+        && data.message is string
+        && data.message.size() <= 300
+        && data.upiId is string
+        && data.upiId.size() <= 120
+        && data.paypalUsername is string
+        && data.paypalUsername.size() <= 80
+        && (!('kofiUsername' in data) || (data.kofiUsername is string && data.kofiUsername.size() <= 80))
+        && data.paymentLinkUrl is string
+        && data.paymentLinkUrl.size() <= 500
+        && data.currency in ['INR', 'USD']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppUpdateConfig(data, configId) {
+      return data.keys().hasAll([
+          'configId',
+          'enabled',
+          'latestVersion',
+          'versionCode',
+          'releaseNotes',
+          'apkDownloadUrl',
+          'forceUpdate',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'enabled',
+          'latestVersion',
+          'versionCode',
+          'releaseNotes',
+          'apkDownloadUrl',
+          'forceUpdate',
+          'updatedAt'
+        ])
+        && configId == 'appUpdate'
+        && data.configId == 'appUpdate'
+        && data.enabled is bool
+        && data.latestVersion is string
+        && data.latestVersion.size() >= 1
+        && data.latestVersion.size() <= 32
+        && data.latestVersion.matches('^[0-9]+\\.[0-9]+\\.[0-9]+$')
+        && data.versionCode is int
+        && data.versionCode >= 1
+        && data.versionCode <= 999999
+        && data.releaseNotes is string
+        && data.releaseNotes.size() <= 1000
+        && data.apkDownloadUrl is string
+        && data.apkDownloadUrl.size() <= 500
+        && data.forceUpdate is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatchlistItem(data, userId, titleId) {
+      return data.keys().hasAll(['uid', 'titleId', 'title', 'category', 'addedAt'])
+        && data.keys().hasOnly(['uid', 'titleId', 'title', 'poster', 'category', 'addedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.titleId)
+        && data.titleId == titleId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && (!('poster' in data) || (data.poster is string && data.poster.size() <= 600))
+        && data.category in ['Series', 'Movie', 'Tv Show']
+        && data.addedAt is timestamp;
+    }
+
+    function isValidContinueProgressItem(data, userId, titleId) {
+      return data.keys().hasAll([
+          'uid', 'titleId', 'episodeId', 'season', 'episodeNumber',
+          'watchedSeconds', 'totalSeconds', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'titleId', 'episodeId', 'season', 'episodeNumber',
+          'totalEpisodes', 'episodeTitle', 'seriesTitle', 'poster',
+          'watchedSeconds', 'totalSeconds', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.titleId)
+        && data.titleId == titleId
+        && data.episodeId is string
+        && data.episodeId.size() >= 1
+        && data.episodeId.size() <= 128
+        && data.season is int
+        && data.season >= 1
+        && data.season <= 200
+        && data.episodeNumber is int
+        && data.episodeNumber >= 1
+        && data.episodeNumber <= 5000
+        && (!('totalEpisodes' in data) || (data.totalEpisodes is int && data.totalEpisodes >= 0 && data.totalEpisodes <= 5000))
+        && (!('episodeTitle' in data) || (data.episodeTitle is string && data.episodeTitle.size() <= 200))
+        && (!('seriesTitle' in data) || (data.seriesTitle is string && data.seriesTitle.size() <= 200))
+        && (!('poster' in data) || (data.poster is string && data.poster.size() <= 600))
+        && data.watchedSeconds is int
+        && data.watchedSeconds >= 0
+        && data.watchedSeconds <= 86400
+        && data.totalSeconds is int
+        && data.totalSeconds >= 1
+        && data.totalSeconds <= 86400
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidViewerProfileDoc(data, userId, profileId) {
+      return data.keys().hasAll([
+          'uid', 'profileId', 'name', 'handle', 'accent',
+          'preferredQuality', 'autoplayNext', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'profileId', 'name', 'handle', 'accent', 'avatar',
+          'preferredQuality', 'autoplayNext', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.profileId)
+        && data.profileId == profileId
+        && data.profileId.size() <= 64
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 60
+        && data.handle is string
+        && data.handle.size() >= 1
+        && data.handle.size() <= 60
+        && data.accent is string
+        && data.accent.size() >= 1
+        && data.accent.size() <= 32
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 45000))
+        && data.preferredQuality in ['1080p', '720p', 'Auto']
+        && data.autoplayNext is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProfileWatchedEpisode(data, userId, profileId, episodeId) {
+      return data.keys().hasAll(['uid', 'profileId', 'episodeId', 'watchedAt'])
+        && data.keys().hasOnly(['uid', 'profileId', 'episodeId', 'watchedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.profileId)
+        && data.profileId == profileId
+        && isValidId(data.episodeId)
+        && data.episodeId == episodeId
+        && data.watchedAt is timestamp;
+    }
+
+    function viewerProfileExists(userId, profileId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/viewerProfiles/$(profileId));
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /private/{docId} {
+        allow get: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && userRootExists(userId);
+        allow list: if false;
+        allow create: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow delete: if isValidId(userId) && isValidId(docId) && docId == 'info' && isOwner(userId);
+      }
+
+      match /watchlist/{titleId} {
+        allow get: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && userRootExists(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && isValidWatchlistItem(incoming(), userId, titleId)
+          && incoming().addedAt == request.time
+          && userRootExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && isValidWatchlistItem(incoming(), userId, titleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'poster', 'category'])
+          && incoming().uid == existing().uid
+          && incoming().titleId == existing().titleId
+          && incoming().addedAt == existing().addedAt
+          && userRootExists(userId);
+        allow delete: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && userRootExists(userId);
+      }
+
+      match /progress/{titleId} {
+        allow get: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && userRootExists(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && isValidContinueProgressItem(incoming(), userId, titleId)
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && isValidContinueProgressItem(incoming(), userId, titleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'episodeId', 'season', 'episodeNumber', 'totalEpisodes',
+            'episodeTitle', 'seriesTitle', 'poster', 'watchedSeconds',
+            'totalSeconds', 'updatedAt'
+          ])
+          && incoming().uid == existing().uid
+          && incoming().titleId == existing().titleId
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow delete: if isValidId(userId)
+          && isValidId(titleId)
+          && isOwner(userId)
+          && userRootExists(userId);
+      }
+
+      match /viewerProfiles/{profileId} {
+        allow get: if isValidId(userId)
+          && isValidId(profileId)
+          && isOwner(userId)
+          && userRootExists(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(profileId)
+          && isOwner(userId)
+          && isValidViewerProfileDoc(incoming(), userId, profileId)
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow update: if isValidId(userId)
+          && isValidId(profileId)
+          && isOwner(userId)
+          && isValidViewerProfileDoc(incoming(), userId, profileId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'handle', 'accent', 'avatar', 'preferredQuality', 'autoplayNext', 'updatedAt'
+          ])
+          && incoming().uid == existing().uid
+          && incoming().profileId == existing().profileId
+          && incoming().updatedAt == request.time
+          && userRootExists(userId);
+        allow delete: if isValidId(userId)
+          && isValidId(profileId)
+          && isOwner(userId)
+          && userRootExists(userId);
+
+        match /progress/{titleId} {
+          allow get: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow list: if isValidId(userId)
+            && isValidId(profileId)
+            && isOwner(userId)
+            && existing().uid == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && isValidContinueProgressItem(incoming(), userId, titleId)
+            && incoming().updatedAt == request.time
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow update: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && isValidContinueProgressItem(incoming(), userId, titleId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'episodeId', 'season', 'episodeNumber', 'totalEpisodes',
+              'episodeTitle', 'seriesTitle', 'poster', 'watchedSeconds',
+              'totalSeconds', 'updatedAt'
+            ])
+            && incoming().uid == existing().uid
+            && incoming().titleId == existing().titleId
+            && incoming().updatedAt == request.time
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow delete: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+        }
+
+        match /watchlist/{titleId} {
+          allow get: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow list: if isValidId(userId)
+            && isValidId(profileId)
+            && isOwner(userId)
+            && existing().uid == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && isValidWatchlistItem(incoming(), userId, titleId)
+            && incoming().addedAt == request.time
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow update: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && isValidWatchlistItem(incoming(), userId, titleId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'poster', 'category'])
+            && incoming().uid == existing().uid
+            && incoming().titleId == existing().titleId
+            && incoming().addedAt == existing().addedAt
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow delete: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(titleId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+        }
+
+        match /history/{episodeId} {
+          allow get: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(episodeId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow list: if isValidId(userId)
+            && isValidId(profileId)
+            && isOwner(userId)
+            && existing().uid == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(episodeId)
+            && isOwner(userId)
+            && isValidProfileWatchedEpisode(incoming(), userId, profileId, episodeId)
+            && incoming().watchedAt == request.time
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow update: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(episodeId)
+            && isOwner(userId)
+            && isValidProfileWatchedEpisode(incoming(), userId, profileId, episodeId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['watchedAt'])
+            && incoming().uid == existing().uid
+            && incoming().profileId == existing().profileId
+            && incoming().episodeId == existing().episodeId
+            && incoming().watchedAt == request.time
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+          allow delete: if isValidId(userId)
+            && isValidId(profileId)
+            && isValidId(episodeId)
+            && isOwner(userId)
+            && userRootExists(userId)
+            && viewerProfileExists(userId, profileId);
+        }
+      }
+    }
+
+    match /developerConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'admin' && isDeveloperAdmin();
+      allow list: if false;
+      allow create: if isValidId(configId)
+        && isDeveloperAdmin()
+        && isValidDeveloperConfigRoot(incoming(), configId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId)
+        && isDeveloperAdmin()
+        && isValidDeveloperConfigRoot(incoming(), configId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['adminEmail', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(configId) && configId == 'admin' && isDeveloperAdmin();
+
+      match /servers/{serverId} {
+        allow get: if isValidId(configId)
+          && isValidId(serverId)
+          && configId == 'admin'
+          && isDeveloperAdmin()
+          && exists(/databases/$(database)/documents/developerConfig/$(configId));
+        allow list: if isValidId(configId)
+          && configId == 'admin'
+          && isDeveloperAdmin()
+          && existing().uid == request.auth.uid;
+        allow create: if isValidId(configId)
+          && isValidId(serverId)
+          && configId == 'admin'
+          && isDeveloperAdmin()
+          && isValidDeveloperServerEntry(incoming(), configId, serverId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/developerConfig/$(configId));
+        allow update: if isValidId(configId)
+          && isValidId(serverId)
+          && configId == 'admin'
+          && isDeveloperAdmin()
+          && isValidDeveloperServerEntry(incoming(), configId, serverId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'link', 'updatedAt'])
+          && incoming().uid == existing().uid
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/developerConfig/$(configId));
+        allow delete: if isValidId(configId)
+          && isValidId(serverId)
+          && configId == 'admin'
+          && isDeveloperAdmin()
+          && exists(/databases/$(database)/documents/developerConfig/$(configId));
+      }
+    }
+
+    match /publicConfig/{configId} {
+      allow get: if isValidId(configId) && configId in ['ads', 'donation', 'appUpdate'];
+      allow list: if false;
+      allow create: if isValidId(configId)
+        && isDeveloperAdmin()
+        && (
+          isValidAdsControlConfig(incoming(), configId) ||
+          isValidDonationConfig(incoming(), configId) ||
+          isValidAppUpdateConfig(incoming(), configId)
+        )
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId)
+        && isDeveloperAdmin()
+        && incoming().configId == existing().configId
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isValidAdsControlConfig(incoming(), configId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'adsEnabled',
+              'adMobAppId',
+              'bannerAdUnitId',
+              'interstitialAdUnitId',
+              'showOnHome',
+              'showOnPlayer',
+              'showOnSearch',
+              'customBannerImageUrl',
+              'customBannerClickUrl',
+              'customBannerTitle',
+              'customInterstitialMediaUrl',
+              'customInterstitialClickUrl',
+              'adTagUrl',
+              'adsterraEnabled',
+              'adsterraBannerKey',
+              'adsterraBannerHost',
+              'adsterraBannerWidth',
+              'adsterraBannerHeight',
+              'adsterraNativeScriptUrl',
+              'adsterraNativeContainerId',
+              'adsterraDirectLinkUrl',
+              'adsterraSocialBarUrl',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isValidDonationConfig(incoming(), configId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'title',
+              'message',
+              'upiId',
+              'paypalUsername',
+              'kofiUsername',
+              'paymentLinkUrl',
+              'currency',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isValidAppUpdateConfig(incoming(), configId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'latestVersion',
+              'versionCode',
+              'releaseNotes',
+              'apkDownloadUrl',
+              'forceUpdate',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(configId)
+        && configId in ['ads', 'donation', 'appUpdate']
+        && isDeveloperAdmin();
+    }
+  }
+}

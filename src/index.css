@@ -1,0 +1,596 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-brand: #f47521;
+  --color-brand-hover: #ff8638;
+  --color-surface: #141519;
+  --color-surface-elevated: #1c1e24;
+  --color-canvas: #09090b;
+}
+
+@layer base {
+  html,
+  body {
+    width: 100%;
+    font-family: var(--font-sans);
+    background-color: #09090b;
+    color: #f4f4f5;
+    scroll-behavior: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
+  }
+
+  @media (max-width: 639px) and (orientation: portrait) {
+    html,
+    body {
+      max-width: 430px;
+      margin: 0 auto;
+    }
+  }
+
+  /* Optical compensation for light text on dark surfaces */
+  body {
+    letter-spacing: 0.005em;
+  }
+
+  img {
+    touch-action: pan-y;
+    -webkit-touch-callout: none;
+    -webkit-user-drag: none;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="tab"],
+  summary,
+  nav,
+  aside,
+  header {
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  #newRow img,
+  #recentRow img,
+  #trendRow img,
+  #anilistRow img,
+  #topRow img,
+  #actionRow img,
+  #continueRow img,
+  #liveNewRow img,
+  #genreBar {
+    touch-action: pan-x pan-y;
+  }
+
+  @media (max-width: 767px) {
+    input,
+    textarea,
+    select {
+      font-size: 16px;
+    }
+  }
+}
+
+.shelf-optimize {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 270px;
+  contain: layout style paint;
+}
+
+.grid-optimize > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 250px;
+  contain: layout style paint;
+}
+
+.card-optimize {
+  contain: layout style paint;
+}
+
+.episode-row-optimize {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+  contain: layout style paint;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* =========================================================
+   NATIVE APP TACTILE FEEL (Zero-delay press & spring curve)
+   ========================================================= */
+.app-press {
+  transition: transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease, opacity 120ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-press:active {
+  transform: scale(0.955);
+}
+
+.app-card-press {
+  transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 140ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-card-press:active {
+  transform: scale(0.97);
+}
+
+.app-row-press {
+  transition: transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-row-press:active {
+  transform: scale(0.985);
+}
+
+/* =========================================================
+   LOW-END DEVICE SMOOTHNESS MODE (html.low-end-mode)
+   Strips expensive blur/shadows/continuous pulse while keeping fast press feedback
+   ========================================================= */
+html.low-end-mode .backdrop-blur-md,
+html.low-end-mode .backdrop-blur-sm,
+html.low-end-mode .backdrop-blur-lg,
+html.low-end-mode .backdrop-blur-xl,
+html.low-end-mode [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.low-end-mode .animate-pulse,
+html.low-end-mode .animate-ping,
+html.low-end-mode .animate-burg-splash-sheen,
+html.low-end-mode .animate-burg-dice-idle,
+html.low-end-mode .animate-burg-dice-roll {
+  animation: none !important;
+}
+
+html.low-end-mode .shadow-xl,
+html.low-end-mode .shadow-2xl {
+  box-shadow: none !important;
+}
+
+html.low-end-mode img {
+  will-change: auto !important;
+}
+
+@keyframes burgSplashLogo {
+  0% {
+    opacity: 0;
+    transform: scale(0.84) translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes burgSplashWordmark {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes burgSplashSheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-140%) skewX(-18deg);
+  }
+  35% {
+    opacity: 0.45;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(220%) skewX(-18deg);
+  }
+}
+
+@keyframes burgSplashBar {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.animate-burg-splash-logo {
+  animation: burgSplashLogo 620ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-burg-splash-wordmark {
+  animation: burgSplashWordmark 560ms cubic-bezier(0.16, 1, 0.3, 1) 180ms both;
+}
+
+.animate-burg-splash-sub {
+  animation: burgSplashWordmark 520ms cubic-bezier(0.16, 1, 0.3, 1) 300ms both;
+}
+
+.animate-burg-splash-sheen {
+  animation: burgSplashSheen 1000ms cubic-bezier(0.16, 1, 0.3, 1) 320ms both;
+}
+
+.animate-burg-splash-bar {
+  transform-origin: left center;
+  animation: burgSplashBar 950ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+@keyframes burgDiceRoll {
+  0% {
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+  22% {
+    transform: translateY(-3px) rotate(-125deg) scale(1.12);
+  }
+  52% {
+    transform: translateY(1px) rotate(-255deg) scale(0.95);
+  }
+  78% {
+    transform: translateY(-1.5px) rotate(-340deg) scale(1.06);
+  }
+  100% {
+    transform: translateY(0) rotate(-360deg) scale(1);
+  }
+}
+
+@keyframes burgDiceIdle {
+  0%,
+  80%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  85% {
+    transform: rotate(-14deg) scale(1.06);
+  }
+  91% {
+    transform: rotate(12deg) scale(1.06);
+  }
+  96% {
+    transform: rotate(-5deg) scale(1.02);
+  }
+}
+
+.animate-burg-dice-roll {
+  animation: burgDiceRoll 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-burg-dice-idle {
+  animation: burgDiceIdle 4.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* =========================================================
+   SMART TV MODE (10-Foot Netflix UI + Yellow Focus + Lightweight)
+   Strictly scoped under html.tv-mode so Mobile stays 100% identical
+   ========================================================= */
+html.tv-mode {
+  font-size: 18px;
+}
+
+html.tv-mode body {
+  max-width: none !important;
+  margin: 0 !important;
+  overflow-x: clip;
+}
+
+/* Universal Yellow Focus Border on every card, button, episode, tab & input */
+html.tv-mode button:focus,
+html.tv-mode button:focus-visible,
+html.tv-mode a:focus,
+html.tv-mode a:focus-visible,
+html.tv-mode input:focus,
+html.tv-mode select:focus,
+html.tv-mode textarea:focus,
+html.tv-mode [role="button"]:focus,
+html.tv-mode [role="button"]:focus-visible,
+html.tv-mode [tabindex="0"]:focus,
+html.tv-mode [tabindex="0"]:focus-visible,
+html.tv-mode [data-tv-focusable="true"]:focus {
+  outline: 3.5px solid #facc15 !important;
+  outline-offset: 2px !important;
+  scroll-margin: 56px !important;
+  position: relative;
+  z-index: 20 !important;
+}
+
+/* Lightweight 32-bit & 64-bit Android TV performance rules (no blur readbacks or expensive animations) */
+html.tv-mode *,
+html.tv-mode *::before,
+html.tv-mode *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition-duration: 0.01ms !important;
+}
+
+html.tv-mode .animate-pulse,
+html.tv-mode .animate-ping,
+html.tv-mode .animate-burg-splash-sheen,
+html.tv-mode .animate-burg-dice-idle,
+html.tv-mode .animate-burg-dice-roll {
+  animation: none !important;
+}
+
+html.tv-mode img {
+  will-change: auto !important;
+  transform: none !important;
+}
+
+/* Left Sidebar 10-foot Netflix TV Navigation (never hide in-player header bar) */
+html.tv-mode header:not(#playerBox header) {
+  display: none !important;
+}
+
+html.tv-mode #playerBox header {
+  display: flex !important;
+}
+
+html.tv-mode aside[data-tv-sidebar="true"] {
+  width: 248px !important;
+  padding: 1.25rem 0.9rem !important;
+}
+
+html.tv-mode aside[data-tv-sidebar="true"] nav button {
+  min-height: 48px !important;
+  font-size: 0.95rem !important;
+}
+
+/* Hide mobile BottomNav in TV mode */
+html.tv-mode nav[aria-label="Mobile Navigation"] {
+  display: none !important;
+}
+
+/* Wide 10-foot Safe Area Containers */
+html.tv-mode main > div,
+html.tv-mode main > section > div,
+html.tv-mode section[aria-label="Airing Schedule"] > div {
+  max-width: none !important;
+  padding-left: 2.25rem !important;
+  padding-right: 2.25rem !important;
+}
+
+html.tv-mode #burgSettings > div,
+html.tv-mode [role="dialog"] > div {
+  max-width: 68rem !important;
+}
+
+/* Hero Carousel Billboard Sizing */
+html.tv-mode section[aria-label="Featured spotlight carousel"] {
+  height: clamp(380px, 56vh, 540px) !important;
+  border-radius: 1.25rem !important;
+}
+
+html.tv-mode section[aria-label="Featured spotlight carousel"] h1,
+html.tv-mode section[aria-label="Featured spotlight carousel"] h2 {
+  font-size: clamp(2rem, 3.6vw, 3.1rem) !important;
+}
+
+html.tv-mode section[aria-label="Featured spotlight carousel"] button[aria-label="Previous featured anime"],
+html.tv-mode section[aria-label="Featured spotlight carousel"] button[aria-label="Next featured anime"] {
+  display: flex !important;
+  opacity: 0.85 !important;
+  width: 3rem !important;
+  height: 3rem !important;
+}
+
+/* Bigger Netflix-style 10-Foot Shelf Poster Cards */
+html.tv-mode #continueRow > button,
+html.tv-mode #newRow > button,
+html.tv-mode #recentRow > button,
+html.tv-mode #trendRow > button,
+html.tv-mode #anilistRow > button,
+html.tv-mode #topRow > button,
+html.tv-mode #actionRow > button,
+html.tv-mode #liveNewRow > button {
+  min-width: 196px !important;
+  width: 196px !important;
+  max-width: 196px !important;
+}
+
+html.tv-mode #continueRow > button > div:first-child {
+  height: 124px !important;
+}
+
+html.tv-mode #newRow > button > div:first-child,
+html.tv-mode #recentRow > button > div:first-child,
+html.tv-mode #trendRow > button > div:first-child,
+html.tv-mode #anilistRow > button > div:first-child,
+html.tv-mode #topRow > button > div:first-child,
+html.tv-mode #actionRow > button > div:first-child,
+html.tv-mode #liveNewRow > button > div:first-child,
+html.tv-mode #newRow > button:last-child,
+html.tv-mode #recentRow > button:last-child,
+html.tv-mode #trendRow > button:last-child,
+html.tv-mode #anilistRow > button:last-child,
+html.tv-mode #topRow > button:last-child,
+html.tv-mode #actionRow > button:last-child {
+  height: 280px !important;
+}
+
+html.tv-mode #continueRow,
+html.tv-mode #newRow,
+html.tv-mode #recentRow,
+html.tv-mode #trendRow,
+html.tv-mode #anilistRow,
+html.tv-mode #topRow,
+html.tv-mode #actionRow,
+html.tv-mode #liveNewRow {
+  gap: 1.15rem !important;
+  padding: 0.65rem 0.55rem !important;
+}
+
+html.tv-mode h2[id$="-heading"] {
+  font-size: 1.6rem !important;
+}
+
+/* Larger Genre & Category Controls */
+html.tv-mode #genreBar button,
+html.tv-mode [aria-label="Content categories"] button {
+  min-height: 46px !important;
+  padding-left: 1.15rem !important;
+  padding-right: 1.15rem !important;
+  font-size: 0.9rem !important;
+}
+
+/* Detail View Episode List 10-foot Sizing */
+html.tv-mode #anikEpList article {
+  padding: 0.85rem !important;
+  gap: 1rem !important;
+}
+
+/* Video Player TV Bar & Sheet Sizing */
+html.tv-mode #playerBox header {
+  padding: 0.85rem 1.75rem !important;
+}
+
+html.tv-mode #playerBox [aria-modal="true"] {
+  max-width: none !important;
+}
+
+/* =========================================================
+   iOS / iPadOS UI & SAFE AREA ADAPTATION (html.platform-ios)
+   ========================================================= */
+html.platform-ios body {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+html.platform-ios header {
+  padding-top: env(safe-area-inset-top, 0px);
+  background-color: #0e0f13 !important;
+}
+
+html.platform-ios nav[aria-label="Mobile Navigation"] {
+  height: calc(60px + env(safe-area-inset-bottom, 0px)) !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  background-color: #141519 !important;
+}
+
+html.platform-ios #playerBox > div {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+html.platform-ios #burgSettings button,
+html.platform-ios #alLogin input,
+html.platform-ios #malLogin input {
+  font-size: 16px;
+}
+
+/* =========================================================
+   DESKTOP UI (Windows, macOS & Linux)
+   Thin scrollbars & crisp desktop hover ergonomics
+   ========================================================= */
+@media (hover: hover) and (pointer: fine) {
+  html {
+    scrollbar-color: #3f3f46 #09090b;
+    scrollbar-width: thin;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #09090b;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #3f3f46;
+    border-radius: 9999px;
+    border: 2px solid #09090b;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #52525b;
+  }
+}
+
+html.platform-windows header {
+  background-color: #0c0d11 !important;
+}
+
+/* Crisp Keyboard & Remote Focus Rings on Desktop & Sidebar */
+aside[data-tv-sidebar="true"] button:focus-visible,
+aside[data-tv-sidebar="true"] a:focus-visible,
+html.platform-windows button:focus-visible,
+html.platform-windows a:focus-visible,
+html.platform-windows [role="button"]:focus-visible,
+html.platform-windows [role="tab"]:focus-visible,
+html.platform-windows [tabindex="0"]:focus-visible,
+html.platform-windows [data-tv-focusable="true"]:focus-visible {
+  outline: 2.5px solid var(--burg-accent, #f47521) !important;
+  outline-offset: 2px !important;
+  scroll-margin: 56px !important;
+}
+
+/* =========================================================
+   FULL-BLEED PURE BLACK PLAYER LOCK (Eliminates top slate bar)
+   ========================================================= */
+html.burg-player-open,
+html.burg-player-open body {
+  background-color: #000000 !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+}
+
+html.burg-player-open nav[aria-label="Mobile Navigation"],
+html.burg-player-open aside[data-tv-sidebar="true"] {
+  display: none !important;
+}
+
+#playerBox:fullscreen,
+#playerBox:-webkit-full-screen {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  background-color: #000000 !important;
+}
+
+#playerBox::backdrop,
+#playerBox::-webkit-backdrop {
+  background-color: #000000 !important;
+}
