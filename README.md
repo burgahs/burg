@@ -1,3 +1,9 @@
+# Burg
+
+[Release](https://img.shields.io/badge/release-V1.0.0-blue)
+[Android](https://img.shields.io/badge/Android-7.0+-brightgreen?logo=android)
+[Android TV](https://img.shields.io/badge/Android_TV-Supported-orange?logo=androidtv)
+[Desktop](https://img.shields.io/badge/Desktop-Supported-blue?logo=windows)
 # BURG 🔥
 Anime Only Streaming App
 
