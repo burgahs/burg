@@ -88,8 +88,19 @@ export function detectSmartTv(preference: TvModePreference = readTvModePreferenc
   const isLandscape = winW > winH;
   const isPhone = MOBILE_PHONE_UA_REGEX.test(ua);
 
-  // Phones stay strictly in standard mobile experience
-  if (isPhone && !EXPLICIT_TV_UA_REGEX.test(ua)) {
+  const touchPoints = navigator.maxTouchPoints || 0;
+  const noTouch = touchPoints === 0;
+  const isBurgApk = /BURG-Android-APK/i.test(ua);
+  const isAndroidZeroTouchLandscape =
+    /Android/i.test(ua) && noTouch && isLandscape && maxW >= 640 && maxH >= 360;
+
+  // Touch phones stay strictly in standard mobile experience (Android TV boxes often omit touch & can include Mobile in stock WebView UAs)
+  if (
+    isPhone &&
+    !EXPLICIT_TV_UA_REGEX.test(ua) &&
+    !(isBurgApk && noTouch) &&
+    !isAndroidZeroTouchLandscape
+  ) {
     cachedIsTvMode = false;
     return false;
   }
@@ -101,12 +112,14 @@ export function detectSmartTv(preference: TvModePreference = readTvModePreferenc
     return true;
   }
 
-  // Generic Android TV WebView / AOSP Browser (omits "Mobile" on Android TV boxes/TVs)
-  const isBurgApk = /BURG-Android-APK/i.test(ua);
+  // Generic Android TV WebView / AOSP Browser / BURG APK running on TV hardware
   const isAndroidNonMobile = /Android/i.test(ua) && !isPhone;
-  if (isAndroidNonMobile && isLandscape && maxW >= 720 && maxH >= 400) {
-    const touchPoints = navigator.maxTouchPoints || 0;
-    const noTouch = touchPoints === 0;
+  if (
+    (isAndroidNonMobile || (isBurgApk && noTouch) || isAndroidZeroTouchLandscape) &&
+    isLandscape &&
+    maxW >= 640 &&
+    maxH >= 360
+  ) {
     const hasCoarseTouchScreen =
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(hover: none) and (pointer: coarse)').matches &&

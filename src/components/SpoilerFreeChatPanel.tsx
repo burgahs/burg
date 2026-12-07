@@ -126,7 +126,7 @@ export function SpoilerFreeChatPanel({
             </span>
           </div>
           <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-            Powered by Google AI · Locked to Ep 1–{episode.number}
+            BURG Companion · Locked to Ep 1–{episode.number}
           </p>
         </div>
 
@@ -198,7 +198,7 @@ export function SpoilerFreeChatPanel({
           <div className="flex justify-start">
             <div className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl bg-[#1b1d24] border border-zinc-800/80 text-xs text-zinc-300">
               <Loader2 className="w-3.5 h-3.5 text-[#f47521] animate-spin" />
-              <span>Google AI is checking Episode {episode.number} context...</span>
+              <span>Checking Episode {episode.number} context...</span>
             </div>
           </div>
         )}
@@ -228,7 +228,7 @@ export function SpoilerFreeChatPanel({
           type="text"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder={`Ask Google AI about Episode ${episode.number} (no spoilers)...`}
+          placeholder={`Ask BURG about Episode ${episode.number} (no spoilers)...`}
           maxLength={4000}
           className="flex-1 min-w-0 h-10 px-3.5 rounded-full bg-[#0b0c0f] border border-zinc-800 focus:border-[#f47521] text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none"
         />

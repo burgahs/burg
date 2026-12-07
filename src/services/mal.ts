@@ -60,9 +60,6 @@ interface RawMalListItem {
 
 function mapMalMediaType(mediaType?: string): ContentCategory {
   if (mediaType === 'movie') return 'Movie';
-  if (mediaType === 'ova' || mediaType === 'special' || mediaType === 'ona') {
-    return 'Tv Show';
-  }
   return 'Series';
 }
 

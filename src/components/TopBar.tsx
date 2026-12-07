@@ -1,4 +1,4 @@
-import { Heart, Search, Settings } from 'lucide-react';
+import { Bell, Heart, Search, Settings } from 'lucide-react';
 import { BURG_LOGO_SRC } from '@/src/components/SplashScreen';
 import { triggerHaptic } from '@/src/utils/haptics';
 import type { ContentCategory, NavTab, ViewerProfile } from '@/src/types';
@@ -7,12 +7,15 @@ interface TopBarProps {
   activeNav: NavTab;
   activeCategory: ContentCategory;
   isDetailOpen: boolean;
+  isNotificationsOpen?: boolean;
+  unreadNotificationCount?: number;
   profile: ViewerProfile;
   activePlatform?: 'ios' | 'windows' | 'android' | 'other';
   hasLeftSidebar?: boolean;
   onSelectNav: (nav: NavTab) => void;
   onSelectCategory: (cat: ContentCategory) => void;
   onOpenSearch: () => void;
+  onOpenNotifications?: () => void;
   onOpenProfile: () => void;
   onOpenDonation?: () => void;
   onGoHome?: () => void;
@@ -22,20 +25,23 @@ export function TopBar({
   activeNav,
   activeCategory,
   isDetailOpen,
+  isNotificationsOpen = false,
+  unreadNotificationCount = 0,
   profile,
   activePlatform = 'other',
   hasLeftSidebar = false,
   onSelectNav,
   onSelectCategory,
   onOpenSearch,
+  onOpenNotifications,
   onOpenProfile,
   onOpenDonation,
   onGoHome,
 }: TopBarProps) {
   const handleDesktopLink = (
-    target: 'home' | 'schedule' | 'Series' | 'Movie' | 'mylist'
+    target: 'home' | 'schedule' | 'Series' | 'Movie' | 'mylist' | 'browse'
   ) => {
-    if (target === 'home' || target === 'schedule') {
+    if (target === 'home' || target === 'schedule' || target === 'browse') {
       onSelectNav(target);
     } else if (target === 'Series' || target === 'Movie') {
       onSelectNav('home');
@@ -47,7 +53,7 @@ export function TopBar({
 
   return (
     <header
-      className={`sticky top-0 z-30 w-full bg-[#09090b]/92 backdrop-blur-md border-b border-white/[0.06] pt-[env(safe-area-inset-top,0px)] ${
+      className={`sticky top-0 z-30 w-full bg-[#09090b]/96 transform-gpu border-b border-white/[0.06] pt-[env(safe-area-inset-top,0px)] ${
         hasLeftSidebar ? 'md:hidden' : ''
       }`}
     >
@@ -90,13 +96,11 @@ export function TopBar({
             type="button"
             onClick={() => handleDesktopLink('home')}
             className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
-              !isDetailOpen && activeNav === 'home' && activeCategory === 'Tv Show'
+              !isDetailOpen && activeNav === 'home' && activeCategory !== 'Movie' && activeCategory !== 'Series'
                 ? 'text-white border-[#f47521]'
-                : !isDetailOpen && activeNav === 'home' && activeCategory !== 'Movie' && activeCategory !== 'Series'
-                  ? 'text-white border-[#f47521]'
-                  : !isDetailOpen && activeNav === 'home'
-                    ? 'text-zinc-200 border-transparent hover:text-white'
-                    : 'text-zinc-400 border-transparent hover:text-white'
+                : !isDetailOpen && activeNav === 'home'
+                  ? 'text-zinc-200 border-transparent hover:text-white'
+                  : 'text-zinc-400 border-transparent hover:text-white'
             }`}
           >
             Home
@@ -145,6 +149,17 @@ export function TopBar({
           >
             My List
           </button>
+          <button
+            type="button"
+            onClick={() => handleDesktopLink('browse')}
+            className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+              !isDetailOpen && activeNav === 'browse'
+                ? 'text-white border-[#f47521]'
+                : 'text-zinc-400 border-transparent hover:text-white'
+            }`}
+          >
+            Browse
+          </button>
         </nav>
 
         {/* Zone 3: Search, Settings & Profile Controls */}
@@ -168,6 +183,49 @@ export function TopBar({
               {activePlatform === 'ios' ? '⌘K' : 'Ctrl K'}
             </kbd>
           </button>
+
+          {onOpenNotifications && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light');
+                onOpenNotifications();
+              }}
+              aria-label={
+                unreadNotificationCount > 0
+                  ? `Notifications (${unreadNotificationCount} unread)`
+                  : 'Notifications'
+              }
+              title="Notifications Center"
+              style={
+                isNotificationsOpen
+                  ? {
+                      backgroundColor: 'rgba(var(--burg-accent-rgb, 244, 117, 33), 0.16)',
+                      borderColor: 'var(--burg-accent, #f47521)',
+                      color: 'var(--burg-accent, #f47521)',
+                    }
+                  : undefined
+              }
+              className={`app-press relative w-[40px] h-[40px] shrink-0 flex items-center justify-center rounded-xl border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521] ${
+                isNotificationsOpen
+                  ? ''
+                  : 'bg-[#14151c] hover:bg-[#1c1e27] text-zinc-200 border-white/[0.08] hover:border-white/[0.18]'
+              }`}
+            >
+              <Bell className="w-[17px] h-[17px] shrink-0" strokeWidth={2.1} />
+              {unreadNotificationCount > 0 && (
+                <span
+                  style={{
+                    backgroundColor: 'var(--burg-accent, #f47521)',
+                    color: 'var(--burg-accent-fg, #000000)',
+                  }}
+                  className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-extrabold leading-none flex items-center justify-center tabular-nums shadow-sm"
+                >
+                  {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenDonation && (
             <button
@@ -207,7 +265,7 @@ export function TopBar({
               onOpenProfile();
             }}
             aria-label={`Switch or manage profile (${profile.name})`}
-            className="app-press h-[40px] px-1.5 md:px-2.5 shrink-0 flex items-center justify-center gap-2 rounded-xl bg-[#15171d] hover:bg-[#1f222a] text-zinc-200 border border-white/[0.08] transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521]"
+            className="app-press h-[40px] px-1.5 md:px-2.5 shrink-0 flex items-center justify-center gap-2 rounded-xl bg-[#15171d] hover:bg-[#1f222a] text-zinc-200 border border-white/[0.08] transition-colors duration-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521]"
           >
             {profile.avatar ? (
               <img

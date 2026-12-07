@@ -50,9 +50,6 @@ function cleanSynopsis(raw?: string | null): string {
 
 function mapFormatToCategory(format?: string | null): ContentCategory {
   if (format === 'MOVIE') return 'Movie';
-  if (format === 'TV_SHORT' || format === 'SPECIAL' || format === 'OVA') {
-    return 'Tv Show';
-  }
   return 'Series';
 }
 
@@ -96,8 +93,10 @@ function buildFallbackEpisodesForTitle(
 
 interface RawAniListNode {
   id: number;
+  idMal?: number | null;
   type?: string | null;
   format?: string | null;
+  status?: string | null;
   title?: { romaji?: string | null; english?: string | null } | null;
   coverImage?: { extraLarge?: string | null; large?: string | null } | null;
   bannerImage?: string | null;
@@ -117,26 +116,31 @@ function mapRawNodeToMediaTitle(
   relationLabel?: string
 ): RelatedMediaRecommendation | null {
   if (!node || !node.id || (node.type && node.type !== 'ANIME')) return null;
+  if (node.format === 'MUSIC' || node.status === 'NOT_YET_RELEASED') return null;
   const poster = node.coverImage?.extraLarge || node.coverImage?.large || '';
   if (!poster) return null;
   const backdrop = node.bannerImage || poster;
   const category = mapFormatToCategory(node.format);
-  const episodesCount = category === 'Movie' ? 1 : Math.max(1, node.episodes || 12);
+  const realEpCount = category === 'Movie' ? 1 : node.episodes && node.episodes > 0 ? node.episodes : 0;
   const id = `anilist-${node.id}`;
   const rating =
     typeof node.averageScore === 'number' && node.averageScore > 0
       ? (node.averageScore / 10).toFixed(1)
-      : '8.0';
+      : 'N/A';
   const titleText = node.title?.english || node.title?.romaji || `Anime #${node.id}`;
+  const romajiAlt =
+    node.title?.romaji && node.title.romaji !== titleText ? node.title.romaji : undefined;
   return {
     id,
+    malId: typeof node.idMal === 'number' && node.idMal > 0 ? node.idMal : undefined,
     title: titleText,
-    englishTitle: node.title?.english || undefined,
-    year: node.startDate?.year || new Date().getFullYear(),
+    englishTitle: romajiAlt,
+    year: node.startDate?.year && node.startDate.year > 1900 ? node.startDate.year : 0,
     rating,
     category,
     seasonsCount: 1,
-    episodesCount,
+    episodesCount: realEpCount,
+    hasUnknownEpisodeCount: category !== 'Movie' && realEpCount === 0,
     section: 'top-picks',
     genres: (node.genres && node.genres.length > 0 ? node.genres : ['Anime']).slice(0, 4),
     synopsis: cleanSynopsis(node.description),
@@ -146,7 +150,7 @@ function mapRawNodeToMediaTitle(
     popularity: typeof node.popularity === 'number' ? node.popularity : undefined,
     countryOfOrigin: node.countryOfOrigin || undefined,
     synonyms: Array.isArray(node.synonyms) ? node.synonyms.filter(Boolean) : undefined,
-    episodes: buildFallbackEpisodesForTitle(id, episodesCount, poster, backdrop, node.duration || 24),
+    episodes: buildFallbackEpisodesForTitle(id, realEpCount || 1, poster, backdrop, node.duration || 24),
     isLiveAniList: true,
     ...(relationLabel ? { relationLabel } : {}),
   };
@@ -238,8 +242,10 @@ const RELATED_QUERY = `
           relationType(version: 2)
           node {
             id
+            idMal
             type
             format
+            status
             title {
               romaji
               english
@@ -268,8 +274,10 @@ const RELATED_QUERY = `
           rating
           mediaRecommendation {
             id
+            idMal
             type
             format
+            status
             title {
               romaji
               english

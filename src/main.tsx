@@ -8,18 +8,9 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   registerSW({immediate: true});
 }
 
-// Disable pinch-to-zoom and multi-touch zoom gestures across mobile browsers
+// Disable Safari multi-touch gesture zoom without blocking compositor touch scrolling
 document.addEventListener('gesturestart', (e) => e.preventDefault(), {passive: false});
 document.addEventListener('gesturechange', (e) => e.preventDefault(), {passive: false});
-document.addEventListener(
-  'touchmove',
-  (e) => {
-    if (e.touches.length > 1) {
-      e.preventDefault();
-    }
-  },
-  {passive: false}
-);
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>

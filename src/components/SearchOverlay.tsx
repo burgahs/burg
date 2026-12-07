@@ -3,7 +3,7 @@ import { ArrowUpRight, Globe, Loader2, Mic, MicOff, Play, RefreshCw, Search, Wan
 import { AdSlotBanner } from '@/src/components/AdSlotBanner';
 import { AnimeCard } from '@/src/components/AnimeShelf';
 import { searchAnimeByMood, type MoodSearchRecommendation } from '@/src/services/ai';
-import { searchAllAnimeApis } from '@/src/services/search';
+import { deduplicateMediaTitles, searchAllAnimeApis } from '@/src/services/search';
 import type { MediaTitle } from '@/src/types';
 import {
   getSuggestedTitle,
@@ -12,6 +12,11 @@ import {
   scoreTitleMatch,
   type FuzzyScoredTitle,
 } from '@/src/utils/fuzzySearch';
+import {
+  clearRememberedMicrophonePermission,
+  ensureMicrophoneAccess,
+  markMicrophonePermissionGranted,
+} from '@/src/utils/microphone';
 
 interface SpeechRecognitionAlternativeLike {
   transcript?: string;
@@ -50,6 +55,7 @@ type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 interface SearchOverlayProps {
   catalog: MediaTitle[];
+  isHidden?: boolean;
   onClose: () => void;
   onSelectTitle: (title: MediaTitle) => void;
 }
@@ -89,51 +95,6 @@ interface AniPmSeriesData {
   title?: string;
   episodeList?: AniPmEpisodeItem[];
 }
-
-const GENRE_FILTERS = [
-  'All',
-  'Action',
-  'Adventure',
-  'Comedy',
-  'Cyberpunk',
-  'Dark Fantasy',
-  'Demons',
-  'Drama',
-  'Ecchi',
-  'Fantasy',
-  'Game',
-  'Harem',
-  'Historical',
-  'Horror',
-  'Isekai',
-  'Josei',
-  'Magic',
-  'Mahou Shoujo',
-  'Martial Arts',
-  'Mecha',
-  'Military',
-  'Music',
-  'Mystery',
-  'Parody',
-  'Psychological',
-  'Reincarnation',
-  'Romance',
-  'Samurai',
-  'School',
-  'Sci-Fi',
-  'Seinen',
-  'Shoujo',
-  'Shounen',
-  'Slice of Life',
-  'Space',
-  'Sports',
-  'Super Power',
-  'Supernatural',
-  'Suspense',
-  'Thriller',
-  'Time Travel',
-  'Vampire',
-];
 
 function resolveAniPmEmbedSrc(
   item: AniPmPartnerTitle,
@@ -214,8 +175,8 @@ function mapAniPmItemToMediaTitle(
     title: titleText,
     englishTitle: item.english_title,
     category: isMovie ? 'Movie' : 'Series',
-    rating: '8.0',
-    year: Number(item.year) || 2024,
+    rating: 'N/A',
+    year: Number(item.year) > 1900 ? Number(item.year) : 0,
     seasonsCount: 1,
     episodesCount: epCount,
     hasUnknownEpisodeCount,
@@ -240,10 +201,14 @@ function formatAniPmAiredDate(aired?: string | number | null): string {
   });
 }
 
-export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlayProps) {
+export function SearchOverlay({
+  catalog,
+  isHidden = false,
+  onClose,
+  onSelectTitle,
+}: SearchOverlayProps) {
   const [searchSource, setSearchSource] = useState<'anilist' | 'mood' | 'anipm'>('anilist');
   const [query, setQuery] = useState('');
-  const [genre, setGenre] = useState('All');
   const [liveResults, setLiveResults] = useState<MediaTitle[] | null>(null);
   const [liveSourcesUsed, setLiveSourcesUsed] = useState<string[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -332,8 +297,11 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
   }, []);
 
   useEffect(() => {
-    inputRef.current?.focus();
+    if (!isHidden) {
+      inputRef.current?.focus();
+    }
     const handleKey = (e: KeyboardEvent) => {
+      if (isHidden) return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', handleKey);
@@ -341,26 +309,28 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
       window.removeEventListener('keydown', handleKey);
       clearMyPlayerTimers();
     };
-  }, [onClose, clearMyPlayerTimers]);
+  }, [isHidden, onClose, clearMyPlayerTimers]);
 
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(-1);
 
   const trimmed = query.trim();
 
+  const hasActiveSearch = trimmed.length >= 1;
+
   const localResults = useMemo<FuzzyScoredTitle[]>(() => {
-    return runFuzzySearch(catalog, trimmed, genre, 30);
-  }, [catalog, genre, trimmed]);
+    if (!hasActiveSearch) return [];
+    return runFuzzySearch(catalog, trimmed, '', 250);
+  }, [catalog, trimmed, hasActiveSearch]);
 
   useEffect(() => {
     setActiveSuggestionIdx(-1);
   }, [trimmed, searchSource]);
 
   const runImmediateAllSourceSearch = useCallback(
-    async (explicitQuery?: string, explicitGenre?: string) => {
+    async (explicitQuery?: string) => {
       const q = (explicitQuery ?? query).trim();
-      const g = explicitGenre ?? genre;
-      if (!q && g === 'All') {
+      if (!q) {
         setLiveResults(null);
         setLiveSourcesUsed([]);
         setIsSearching(false);
@@ -378,7 +348,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
         const { results: fetched, sourcesUsed } = await searchAllAnimeApis(
           q,
           controller.signal,
-          g,
+          '',
           (updated) => {
             if (!controller.signal.aborted) {
               setLiveResults(updated.results);
@@ -404,7 +374,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
         }
       }
     },
-    [query, genre]
+    [query]
   );
 
   useEffect(() => {
@@ -412,7 +382,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
       return;
     }
 
-    if (trimmed.length === 0 && genre === 'All') {
+    if (trimmed.length === 0) {
       liveSearchAbortRef.current?.abort();
       setLiveResults(null);
       setLiveSourcesUsed([]);
@@ -432,7 +402,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
         const { results: fetched, sourcesUsed } = await searchAllAnimeApis(
           trimmed,
           controller.signal,
-          genre,
+          '',
           (updated) => {
             if (!controller.signal.aborted) {
               setLiveResults(updated.results);
@@ -463,7 +433,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [searchSource, trimmed, genre]);
+  }, [searchSource, trimmed]);
 
   const stopVoiceSearch = useCallback((abort = false) => {
     const rec = recognitionRef.current;
@@ -699,25 +669,14 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
       return;
     }
 
-    // Request explicit microphone permission upfront (and release track immediately so SpeechRecognition has clean access)
-    if (navigator.mediaDevices?.getUserMedia) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
-      } catch (err) {
-        const name = (err as { name?: string })?.name || '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-          setMicStatusText('Microphone access denied. Enable mic permission in browser/device settings to search by voice.');
-          return;
-        }
-        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-          setMicStatusText('No microphone found on this device.');
-          return;
-        }
-        // For transient device lock errors (e.g. NotReadableError), let SpeechRecognition attempt direct mic capture
+    const micAccess = await ensureMicrophoneAccess();
+    if (!micAccess.granted) {
+      if (micAccess.reason === 'denied') {
+        setMicStatusText('Microphone access denied. Enable mic permission in browser/device settings to search by voice.');
+      } else {
+        setMicStatusText('No microphone found on this device.');
       }
+      return;
     }
 
     stopVoiceSearch(true);
@@ -733,6 +692,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
       let latestTranscript = '';
 
       recognition.onstart = () => {
+        markMicrophonePermissionGranted();
         setIsListening(true);
         setMicStatusText('Listening... speak an anime title or mood');
       };
@@ -780,6 +740,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
           return;
         }
         if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+          clearRememberedMicrophonePermission();
           setMicStatusText('Microphone permission denied. Enable mic access in settings.');
         } else if (errCode === 'no-speech') {
           setMicStatusText('No voice heard. Tap the mic and speak clearly.');
@@ -812,49 +773,14 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
   }, [isListening, stopVoiceSearch, runImmediateAllSourceSearch, runMoodSearch]);
 
   const results = useMemo<FuzzyScoredTitle[]>(() => {
-    if (liveResults && liveResults.length > 0 && (trimmed.length >= 1 || genre !== 'All')) {
-      const seenIds = new Set<string>();
-      const seenMalIds = new Set<number>();
-      const seenTitleYearKeys = new Set<string>();
-      const mergedItems: MediaTitle[] = [];
+    if (!hasActiveSearch) return [];
+    if (liveResults && liveResults.length > 0) {
+      const mergedItems = deduplicateMediaTitles([
+        ...liveResults,
+        ...localResults.map((r) => r.item),
+      ]);
 
-      const pushUnique = (item: MediaTitle) => {
-        const tKey = item.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-        const tYearKey = tKey ? `${tKey}::${item.year || ''}` : '';
-        if (seenIds.has(item.id)) return;
-        if (item.malId && seenMalIds.has(item.malId)) return;
-        if (tYearKey && seenTitleYearKeys.has(tYearKey)) return;
-        seenIds.add(item.id);
-        if (item.malId) seenMalIds.add(item.malId);
-        if (tYearKey) seenTitleYearKeys.add(tYearKey);
-        mergedItems.push(item);
-      };
-
-      for (const item of liveResults) pushUnique(item);
-      for (const r of localResults) pushUnique(r.item);
-
-      const genreScoped =
-        genre === 'All'
-          ? mergedItems
-          : (() => {
-              const gLower = genre.toLowerCase();
-              const aliases =
-                gLower === 'time travel'
-                  ? ['time travel', 'time manipulation']
-                  : gLower === 'game'
-                    ? ['game', 'video games', 'virtual world', 'board game']
-                    : gLower === 'suspense'
-                      ? ['suspense', 'thriller', 'mystery']
-                      : [gLower];
-              return mergedItems.filter((item) =>
-                item.genres.some((g) => {
-                  const gl = g.toLowerCase();
-                  return aliases.some((alias) => gl.includes(alias));
-                })
-              );
-            })();
-
-      return genreScoped
+      return mergedItems
         .map((item) => ({
           item,
           score: trimmed.length >= 1 ? Math.max(scoreTitleMatch(trimmed, item), trimmed.length === 1 ? 65 : 55) : 100,
@@ -863,10 +789,10 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
           (a, b) =>
             b.score - a.score || (b.item.popularity ?? 0) - (a.item.popularity ?? 0)
         )
-        .slice(0, 120);
+        .slice(0, 300);
     }
     return localResults;
-  }, [trimmed, localResults, liveResults, genre]);
+  }, [trimmed, localResults, liveResults, hasActiveSearch]);
 
   const autoSuggestions = useMemo(() => {
     if (!trimmed || suggestionsDismissed || searchSource === 'mood') return [];
@@ -875,8 +801,8 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
         [...catalog, ...(liveResults ?? [])].map((item) => [item.id, item])
       ).values()
     );
-    return getTitleAutoSuggestions(trimmed, pool, genre, 7);
-  }, [trimmed, suggestionsDismissed, searchSource, catalog, liveResults, genre]);
+    return getTitleAutoSuggestions(trimmed, pool, '', 7);
+  }, [trimmed, suggestionsDismissed, searchSource, catalog, liveResults]);
 
   const suggestedTitle = useMemo(() => {
     if (trimmed.length < 1 || results.length > 0) return 'Naruto';
@@ -909,7 +835,7 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              All Sources (AniList · MAL · Kitsu · Jikan)
+              AniList · MAL · Kitsu · Jikan
             </button>
             <button
               type="button"
@@ -971,7 +897,6 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
                       void searchAniPmTitles(chosen.title);
                     } else if (chosen.item) {
                       onSelectTitle(chosen.item);
-                      onClose();
                     } else {
                       setQuery(chosen.title);
                       setSuggestionsDismissed(true);
@@ -1104,7 +1029,6 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
                         void searchAniPmTitles(suggestion.title);
                       } else if (suggestion.item) {
                         onSelectTitle(suggestion.item);
-                        onClose();
                       } else {
                         setQuery(suggestion.title);
                         setSuggestionsDismissed(true);
@@ -1227,7 +1151,6 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
                         item={matchedTitle}
                         onSelect={(selected) => {
                           onSelectTitle(selected);
-                          onClose();
                         }}
                       />
                       <div className="pt-1 border-t border-zinc-800/70 space-y-1">
@@ -1287,7 +1210,6 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
                       type="button"
                       onClick={() => {
                         onSelectTitle(mapAniPmItemToMediaTitle(selectedAniPm, aniPmEpisodes));
-                        onClose();
                       }}
                       className="px-3 py-1 rounded-lg bg-[#f47521] text-black text-xs font-bold cursor-pointer"
                     >
@@ -1513,100 +1435,88 @@ export function SearchOverlay({ catalog, onClose, onSelectTitle }: SearchOverlay
           </div>
         ) : (
           <>
-            {/* Genre Filter Buttons */}
-            <div
-              data-tv-row="true"
-              className="flex items-center gap-2 overflow-x-auto no-scrollbar py-4"
-            >
-              {GENRE_FILTERS.map((item) => {
-                const active = genre === item;
-                return (
-                  <button
-                    key={item}
-                    type="button"
-                    onClick={() => setGenre(item)}
-                    className={`min-h-[40px] px-4 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-[#f47521] text-white'
-                        : 'bg-[#141519] text-zinc-300 border border-zinc-800 hover:border-zinc-600'
-                    }`}
-                  >
-                    {item}
-                  </button>
-                );
-              })}
-            </div>
-
             {/* Results */}
-            <div id="searchResults" className="mt-2">
-              <p className="text-xs font-medium text-zinc-400 mb-4 tabular-nums">
-                {isSearching
-                  ? `Searching AniList, MAL, Jikan, Kitsu & AniPM for "${trimmed}"...`
-                  : `${results.length} ${results.length === 1 ? 'title' : 'titles'} found${
-                      isWorldwide && liveSourcesUsed.length > 0
-                        ? ` · ${liveSourcesUsed.join(' · ')}`
-                        : isWorldwide
-                          ? ' worldwide'
-                          : ''
-                    }`}
-              </p>
+            {!hasActiveSearch ? (
+              <div className="mt-4 bg-[#141519]/60 border border-zinc-800/70 rounded-2xl p-8 text-center space-y-2">
+                <Search className="w-6 h-6 text-[#f47521] mx-auto opacity-85" />
+                <p className="text-sm font-semibold text-zinc-200">
+                  Type an anime title above to search
+                </p>
+                <p className="text-xs text-zinc-400">
+                  Instant search across AniList, MyAnimeList, Kitsu, Jikan &amp; AniPM
+                </p>
+              </div>
+            ) : (
+              <div id="searchResults" className="mt-3">
+                <p className="text-xs font-medium text-zinc-400 mb-3 tabular-nums">
+                  {isSearching
+                    ? `Searching AniList, MAL, Jikan, Kitsu & AniPM${trimmed ? ` for "${trimmed}"` : ''}...`
+                    : `${results.length} ${results.length === 1 ? 'title' : 'titles'} found${
+                        isWorldwide && liveSourcesUsed.length > 0
+                          ? ` · ${liveSourcesUsed.join(' · ')}`
+                          : isWorldwide
+                            ? ' worldwide'
+                            : ''
+                      }`}
+                </p>
 
-              {isSearching && results.length === 0 ? (
-                <div className="bg-[#141519] border border-zinc-800/80 rounded-2xl p-10 text-center space-y-3">
-                  <Globe className="w-7 h-7 text-[#f47521] mx-auto animate-pulse" />
-                  <p className="text-base font-semibold text-white">
-                    Searching Worldwide for &ldquo;{trimmed}&rdquo;...
-                  </p>
-                  <p className="text-sm text-zinc-400">
-                    Searching AniList, MyAnimeList &amp; Kitsu databases
-                  </p>
-                </div>
-              ) : results.length === 0 ? (
-                <div className="bg-[#141519] border border-zinc-800/80 rounded-2xl p-10 text-center space-y-3">
-                  <p className="text-base font-semibold text-white">
-                    &ldquo;{trimmed}&rdquo; not found
-                  </p>
-                  <p className="text-sm text-zinc-400">
-                    Did you mean{' '}
-                    <button
-                      type="button"
-                      onClick={() => setQuery(suggestedTitle)}
-                      className="text-[#f47521] font-bold hover:underline cursor-pointer"
-                    >
-                      {suggestedTitle}
-                    </button>
-                    ?
-                  </p>
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setQuery('');
-                        setGenre('All');
-                        setLiveResults(null);
-                      }}
-                      className="mt-2 min-h-[44px] px-5 rounded-full bg-[#f47521] text-white text-sm font-semibold cursor-pointer"
-                    >
-                      Reset Search
-                    </button>
+                {isSearching && results.length === 0 ? (
+                  <div className="bg-[#141519] border border-zinc-800/80 rounded-2xl p-10 text-center space-y-3">
+                    <Globe className="w-7 h-7 text-[#f47521] mx-auto animate-pulse" />
+                    <p className="text-base font-semibold text-white">
+                      Searching Worldwide{trimmed ? ` for "${trimmed}"` : ''}...
+                    </p>
+                    <p className="text-sm text-zinc-400">
+                      Searching AniList, MyAnimeList &amp; Kitsu databases
+                    </p>
                   </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2 md:gap-4 pb-10 grid-optimize">
-                  {results.map(({ item, score }) => (
-                    <AnimeCard
-                      key={item.id}
-                      item={item}
-                      matchScore={showMatchBadges ? score : undefined}
-                      onSelect={(selected) => {
-                        onSelectTitle(selected);
-                        onClose();
-                      }}
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
+                ) : results.length === 0 ? (
+                  <div className="bg-[#141519] border border-zinc-800/80 rounded-2xl p-10 text-center space-y-3">
+                    <p className="text-base font-semibold text-white">
+                      {trimmed ? `“${trimmed}” not found` : 'No titles found'}
+                    </p>
+                    {trimmed && (
+                      <p className="text-sm text-zinc-400">
+                        Did you mean{' '}
+                        <button
+                          type="button"
+                          onClick={() => setQuery(suggestedTitle)}
+                          className="text-[#f47521] font-bold hover:underline cursor-pointer"
+                        >
+                          {suggestedTitle}
+                        </button>
+                        ?
+                      </p>
+                    )}
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuery('');
+                          setLiveResults(null);
+                        }}
+                        className="mt-2 min-h-[40px] px-5 rounded-full bg-[#f47521] text-white text-sm font-semibold cursor-pointer"
+                      >
+                        Reset Search
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2 md:gap-4 pb-10 grid-optimize">
+                    {results.map(({ item, score }) => (
+                      <AnimeCard
+                        key={item.id}
+                        item={item}
+                        matchScore={showMatchBadges ? score : undefined}
+                        onSelect={(selected) => {
+                          onSelectTitle(selected);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>

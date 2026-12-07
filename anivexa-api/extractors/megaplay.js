@@ -156,13 +156,13 @@ function buildSourceUrl(origin, path, fileId) {
 }
 
 async function fetchText(fetchImpl, url, headers) {
-  const response = await fetchImpl(url, { headers });
+  const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(4000) });
   if (!response.ok) throw new Error(`MegaPlay HTTP ${response.status}: ${url}`);
   return response.text();
 }
 
 async function fetchJson(fetchImpl, url, headers) {
-  const response = await fetchImpl(url, { headers });
+  const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(4000) });
   if (!response.ok) throw new Error(`MegaPlay HTTP ${response.status}: ${url}`);
   return response.json();
 }

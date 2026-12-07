@@ -18,23 +18,33 @@ async function anikotoBase({ force = false } = {}) {
   if (!force && ANIKOTO_BASE && Date.now() - ANIKOTO_BASE_AT < ANIKOTO_BASE_TTL_MS) {
     return ANIKOTO_BASE;
   }
-  const candidates = [ANIKOTO_BASE, ...ANIKOTO_KNOWN_HOSTS].filter(Boolean);
-  for (const host of [...new Set(candidates)]) {
-    try {
-      const res = await fetch(`${host}/`, {
-        headers: { "User-Agent": UA, Accept: "text/html,*/*" },
-        redirect: "follow",
-        signal: AbortSignal.timeout(3000),
-      });
-      if (!res.ok) continue;
-      const origin = new URL(res.url).origin;
-      if (!origin || !/^https?:$/.test(new URL(origin).protocol)) continue;
-      ANIKOTO_BASE = origin;
-      ANIKOTO_BASE_AT = Date.now();
-      return ANIKOTO_BASE;
-    } catch {}
+  const candidates = [...new Set([ANIKOTO_BASE, ...ANIKOTO_KNOWN_HOSTS].filter(Boolean))];
+  try {
+    const controller = new AbortController();
+    const resolvedOrigin = await Promise.any(
+      candidates.map(async (host) => {
+        const res = await fetch(`${host}/`, {
+          headers: { "User-Agent": UA, Accept: "text/html,*/*" },
+          redirect: "follow",
+          signal: AbortSignal.any
+            ? AbortSignal.any([controller.signal, AbortSignal.timeout(2200)])
+            : controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const origin = new URL(res.url).origin;
+        if (!origin || !/^https?:$/.test(new URL(origin).protocol)) {
+          throw new Error("Invalid origin");
+        }
+        return origin;
+      })
+    );
+    controller.abort();
+    ANIKOTO_BASE = resolvedOrigin;
+    ANIKOTO_BASE_AT = Date.now();
+    return ANIKOTO_BASE;
+  } catch {
+    return ANIKOTO_BASE;
   }
-  return ANIKOTO_BASE;
 }
 
 function anikotoBaseSync() {
@@ -58,7 +68,7 @@ function normalize(s) {
 async function httpGet(url, headers = {}) {
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "text/html,*/*", ...headers },
-    signal: AbortSignal.timeout(3800),
+    signal: AbortSignal.timeout(2800),
   });
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
@@ -72,7 +82,7 @@ async function httpGet(url, headers = {}) {
 async function getJSON(url, headers = {}) {
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "application/json,*/*", ...headers },
-    signal: AbortSignal.timeout(3800),
+    signal: AbortSignal.timeout(2800),
   });
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
@@ -226,26 +236,38 @@ async function findAnikotoShow(media, anizip) {
   const titles = [...new Set(buildTitles(media, mappings).filter(Boolean))];
   const keywords = buildTitleSearchQueries(titles, 8);
   const allCandidatesMap = new Map();
+  const scoreRawList = () =>
+    [...allCandidatesMap.values()].map((candidate) => {
+      const titleScore = titleIdentityScore(titles, [candidate.name, candidate.jp, candidate.slug.replace(/-/g, " ")]);
+      return { ...candidate, titleScore, legacyScore: scoreCandidate(candidate, media.title?.english, media.title?.romaji, media.synonyms || []) };
+    });
+
   for (let index = 0; index < keywords.length; index += 4) {
     const results = await Promise.all(keywords.slice(index, index + 4).map((keyword) => searchAnikoto(keyword).catch(() => [])));
     for (const list of results) for (const candidate of list) allCandidatesMap.set(candidate.slug, candidate);
+    if (scoreRawList().some((c) => c.titleScore >= 0.72)) {
+      break;
+    }
   }
 
-  const candidates = [...allCandidatesMap.values()].map((candidate) => {
-    const titleScore = titleIdentityScore(titles, [candidate.name, candidate.jp, candidate.slug.replace(/-/g, " ")]);
-    return { ...candidate, titleScore, legacyScore: scoreCandidate(candidate, media.title?.english, media.title?.romaji, media.synonyms || []) };
-  }).filter((candidate) => candidate.titleScore >= 0.28)
+  const candidates = scoreRawList()
+    .filter((candidate) => candidate.titleScore >= 0.28)
     .sort((left, right) => right.titleScore - left.titleScore || right.legacyScore - left.legacyScore)
     .slice(0, 6);
 
   if (!candidates.length) throw new Error(`No confident Anikoto title candidates for AniList ${media.id}`);
+  const expectedMal = Number(media.idMal) || null;
   const inspected = [];
   for (let index = 0; index < candidates.length; index += 4) {
     const batch = await Promise.allSettled(candidates.slice(index, index + 4).map(inspectAnikotoCandidate));
     for (const result of batch) if (result.status === "fulfilled" && result.value) inspected.push(result.value);
+    if (expectedMal && inspected.some((c) => c.episodes.some((ep) => ep.malId === expectedMal))) {
+      break;
+    }
+    if (!expectedMal && inspected.some((c) => c.titleScore >= 0.8)) {
+      break;
+    }
   }
-
-  const expectedMal = Number(media.idMal) || null;
   if (expectedMal) {
     const exact = inspected.filter((candidate) => candidate.episodes.some((episode) => episode.malId === expectedMal));
     if (exact.length) {
@@ -483,51 +505,101 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
   const subSeen = new Set();
   const dlSeen = new Set();
 
+  const uniqueServerItems = [];
   for (const item of serverItems) {
     const serverKey = `${item.name}:${item.subtitleType || item.serverType || audio}`;
     if (serverSeen.has(serverKey)) continue;
     serverSeen.add(serverKey);
+    uniqueServerItems.push(item);
+  }
 
-    const resolved = item.linkId.startsWith("http")
-      ? { result: { url: item.linkId } }
-      : await getJSON(`${base}/ajax/server?get=${encodeURIComponent(item.linkId)}`, {
-          "X-Requested-With": "XMLHttpRequest",
-          Referer: `${base}/`
-        }).catch(() => null);
-
-    const embedUrl = resolved?.result?.url;
-    if (!embedUrl) continue;
-
-    let serverIntro = { start: 0, end: 0 };
-    let serverOutro = { start: 0, end: 0 };
-
-    if (resolved?.result?.skip_data?.intro?.length === 2) {
-      const [s, e] = resolved.result.skip_data.intro;
-      if (s || e) serverIntro = { start: Number(s) || 0, end: Number(e) || 0 };
+  const serverBatch = uniqueServerItems.slice(0, 4);
+  const resolvedServers = await new Promise((resolve) => {
+    if (serverBatch.length === 0) {
+      resolve([]);
+      return;
     }
-    if (resolved?.result?.skip_data?.outro?.length === 2) {
-      const [s, e] = resolved.result.skip_data.outro;
-      if (s || e) serverOutro = { start: Number(s) || 0, end: Number(e) || 0 };
-    }
+    const collected = new Array(serverBatch.length).fill(null);
+    let settledCount = 0;
+    let finished = false;
+    let firstHlsAt = 0;
+    let graceTimer = null;
 
-    const hlsSources = [];
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(collected.filter(Boolean));
+    };
 
-    if (embedUrl.includes("#aHR0c")) {
-      const b64 = embedUrl.split("#")[1];
-      try {
-        const decodedUrl = atob(b64);
-        if (decodedUrl.includes(".m3u8")) {
-          hlsSources.push({ url: decodedUrl, variant: null });
+    serverBatch.forEach((item, idx) => {
+      (async () => {
+        const resolved = item.linkId.startsWith("http")
+          ? { result: { url: item.linkId } }
+          : await getJSON(`${base}/ajax/server?get=${encodeURIComponent(item.linkId)}`, {
+              "X-Requested-With": "XMLHttpRequest",
+              Referer: `${base}/`
+            }).catch(() => null);
+
+        const embedUrl = resolved?.result?.url;
+        if (!embedUrl) return null;
+
+        let serverIntro = { start: 0, end: 0 };
+        let serverOutro = { start: 0, end: 0 };
+
+        if (resolved?.result?.skip_data?.intro?.length === 2) {
+          const [s, e] = resolved.result.skip_data.intro;
+          if (s || e) serverIntro = { start: Number(s) || 0, end: Number(e) || 0 };
         }
-      } catch (e) {}
-    }
+        if (resolved?.result?.skip_data?.outro?.length === 2) {
+          const [s, e] = resolved.result.skip_data.outro;
+          if (s || e) serverOutro = { start: Number(s) || 0, end: Number(e) || 0 };
+        }
 
-    const extracted = await extractEmbedSource(embedUrl);
+        const hlsSources = [];
+        if (embedUrl.includes("#aHR0c")) {
+          const b64 = embedUrl.split("#")[1];
+          try {
+            const decodedUrl = atob(b64);
+            if (decodedUrl.includes(".m3u8")) {
+              hlsSources.push({ url: decodedUrl, variant: null });
+            }
+          } catch (e) {}
+        }
+
+        const extracted = await extractEmbedSource(embedUrl);
+        return { item, embedUrl, serverIntro, serverOutro, hlsSources, extracted };
+      })()
+        .then((entry) => {
+          collected[idx] = entry;
+          settledCount += 1;
+          const hasHls = Boolean(entry && (entry.hlsSources.length > 0 || entry.extracted?.sources?.length));
+          if (hasHls && !firstHlsAt) {
+            firstHlsAt = Date.now();
+            graceTimer = setTimeout(finish, 200);
+          }
+          if (settledCount >= serverBatch.length) {
+            finish();
+          }
+        })
+        .catch(() => {
+          settledCount += 1;
+          if (settledCount >= serverBatch.length) {
+            finish();
+          }
+        });
+    });
+  });
+
+  for (const entry of resolvedServers) {
+    if (!entry) continue;
+    const { item, embedUrl, hlsSources, extracted } = entry;
+    let { serverIntro, serverOutro } = entry;
     const itemSubs = [];
 
     if (extracted?.sources?.length) {
       for (const source of extracted.sources) {
-        if (!hlsSources.some((item) => item.url === source.url)) hlsSources.push(source);
+        if (!hlsSources.some((existing) => existing.url === source.url)) hlsSources.push(source);
       }
 
       for (const t of extracted.tracks ?? []) {
@@ -590,23 +662,23 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
     }
   }
 
-  for (const dl of downloadItems) {
-    let dlUrl = dl.url;
-    if (!dlUrl && dl.linkId) {
-      const resolved = await getJSON(`${base}/ajax/server?get=${encodeURIComponent(dl.linkId)}`, {
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: `${base}/`
-      }).catch(() => null);
-      dlUrl = resolved?.result?.url;
-    }
-
-    if (dlUrl && !dlSeen.has(dlUrl)) {
-      dlSeen.add(dlUrl);
-      downloads.push({
-        url: dlUrl,
-        label: dl.name
-      });
-    }
+  if (ctx?.includeDownloads === true && downloadItems.length > 0) {
+    await Promise.all(
+      downloadItems.map(async (dl) => {
+        let dlUrl = dl.url;
+        if (!dlUrl && dl.linkId) {
+          const resolved = await getJSON(`${base}/ajax/server?get=${encodeURIComponent(dl.linkId)}`, {
+            "X-Requested-With": "XMLHttpRequest",
+            Referer: `${base}/`
+          }).catch(() => null);
+          dlUrl = resolved?.result?.url;
+        }
+        if (dlUrl && !dlSeen.has(dlUrl)) {
+          dlSeen.add(dlUrl);
+          downloads.push({ url: dlUrl, label: dl.name });
+        }
+      })
+    );
   }
 
   streams.sort((left, right) => streamRank(left) - streamRank(right));

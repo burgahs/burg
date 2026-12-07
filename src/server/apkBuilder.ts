@@ -6,8 +6,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 const APK_PACKAGE_NAME = 'com.burg.anime';
-const APK_VERSION_CODE = 240;
-const APK_VERSION_NAME = '2.4.0';
+const APK_VERSION_CODE = 241;
+const APK_VERSION_NAME = '2.4.1';
 const APK_MIN_SDK = 24;
 const APK_TARGET_SDK = 34;
 
@@ -264,6 +264,110 @@ function buildBurgLauncherIconPng(): Buffer {
   return cachedIconPng;
 }
 
+let cachedTvBannerPng: Buffer | null = null;
+
+function buildBurgTvBannerPng(): Buffer {
+  if (cachedTvBannerPng) return cachedTvBannerPng;
+
+  // Android TV Leanback standard xhdpi banner: 320x180 RGBA
+  const width = 320;
+  const height = 180;
+  const rowBytes = 1 + width * 4;
+  const raw = Buffer.alloc(rowBytes * height);
+
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * rowBytes;
+    raw[rowOff] = 0;
+    const ny = y / height; // 0..1
+    for (let x = 0; x < width; x += 1) {
+      const px = rowOff + 1 + x * 4;
+      const nx = x / width; // 0..1
+
+      // Rich obsidian backdrop with subtle ambient orange glow from bottom-left
+      const glowDist = Math.hypot((nx - 0.25) * 1.3, ny - 0.55);
+      const glow = Math.max(0, 1 - glowDist * 1.45);
+      let r = Math.round(9 + glow * 42);
+      let g = Math.round(9 + glow * 19);
+      let b = Math.round(12 + glow * 4);
+
+      // Subtle orange border inset (2px)
+      if (x < 3 || x >= width - 3 || y < 3 || y >= height - 3) {
+        r = 244;
+        g = 117;
+        b = 33;
+      } else {
+        // Centered circular badge + stylized geometric "B." monogram + widescreen accent bars
+        const bx = (x - 108) / 48; // centered around x=108
+        const by = (y - 90) / 48;
+        const badgeDist = Math.hypot(bx, by);
+        if (badgeDist <= 1.0 && badgeDist >= 0.88) {
+          r = 244;
+          g = 117;
+          b = 33;
+        } else if (badgeDist < 0.88) {
+          const inStem = bx >= -0.4 && bx <= -0.2 && by >= -0.44 && by <= 0.44;
+          const inTopBar = bx >= -0.4 && bx <= 0.12 && by >= -0.44 && by <= -0.26;
+          const inMidBar = bx >= -0.4 && bx <= 0.12 && by >= -0.08 && by <= 0.08;
+          const inBotBar = bx >= -0.4 && bx <= 0.14 && by >= 0.26 && by <= 0.44;
+          const topBowlDist = Math.hypot(bx - 0.08, by + 0.18);
+          const botBowlDist = Math.hypot(bx - 0.1, by - 0.18);
+          const inTopBowl = bx >= 0.01 && topBowlDist <= 0.27 && topBowlDist >= 0.09;
+          const inBotBowl = bx >= 0.01 && botBowlDist <= 0.27 && botBowlDist >= 0.09;
+          const dotDist = Math.hypot(bx - 0.4, by - 0.34);
+          if (inStem || inTopBar || inMidBar || inBotBar || inTopBowl || inBotBowl) {
+            r = 244;
+            g = 117;
+            b = 33;
+          } else if (dotDist <= 0.1) {
+            r = 255;
+            g = 255;
+            b = 255;
+          }
+        }
+
+        // Clean horizontal title bars beside the monogram for a pro TV card silhouette
+        if (x >= 174 && x <= 268 && y >= 68 && y <= 84) {
+          r = 255;
+          g = 255;
+          b = 255;
+        } else if (x >= 174 && x <= 238 && y >= 94 && y <= 104) {
+          r = 244;
+          g = 117;
+          b = 33;
+        } else if (x >= 174 && x <= 216 && y >= 112 && y <= 118) {
+          r = 161;
+          g = 161;
+          b = 170;
+        }
+      }
+
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+      raw[px + 3] = 255;
+    }
+  }
+
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const compressed = zlib.deflateSync(raw, { level: 9 });
+  cachedTvBannerPng = Buffer.concat([
+    sig,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return cachedTvBannerPng;
+}
+
 // ---------------------------------------------------------------------------
 // Android Binary String Pool (used in both resources.arsc and AndroidManifest.xml)
 // ---------------------------------------------------------------------------
@@ -332,62 +436,73 @@ function encodeStringPoolChunk(strings: string[], utf8: boolean): Buffer {
 }
 
 // ---------------------------------------------------------------------------
-// resources.arsc Builder (Package 0x7f: drawable/ic_launcher + string/app_name)
+// resources.arsc Builder (Package 0x7f: drawable/ic_launcher + drawable/tv_banner + string/app_name)
 // ---------------------------------------------------------------------------
 function buildResourcesArsc(): Buffer {
-  const globalPool = encodeStringPoolChunk(['res/drawable/ic_launcher.png', 'BURG.'], true);
+  const globalPool = encodeStringPoolChunk(
+    ['res/drawable/ic_launcher.png', 'res/drawable/tv_banner.png', 'BURG.'],
+    true
+  );
   const typePool = encodeStringPoolChunk(['drawable', 'string'], true);
-  const keyPool = encodeStringPoolChunk(['ic_launcher', 'app_name'], true);
+  const keyPool = encodeStringPoolChunk(['ic_launcher', 'tv_banner', 'app_name'], true);
 
-  const buildTypeSpecChunk = (typeId: number) => {
-    const buf = Buffer.alloc(20);
+  const buildTypeSpecChunk = (typeId: number, entryCount: number) => {
+    const totalSize = 16 + entryCount * 4;
+    const buf = Buffer.alloc(totalSize);
     buf.writeUInt16LE(0x0202, 0); // RES_TABLE_TYPE_SPEC_TYPE
     buf.writeUInt16LE(16, 2);
-    buf.writeUInt32LE(20, 4);
+    buf.writeUInt32LE(totalSize, 4);
     buf[8] = typeId;
-    buf.writeUInt32LE(1, 12); // entryCount = 1
-    buf.writeUInt32LE(0, 16); // spec flags
+    buf.writeUInt32LE(entryCount, 12);
     return buf;
   };
 
-  const buildTypeChunk = (typeId: number, keyIdx: number, globalStrIdx: number) => {
+  const buildTypeChunk = (
+    typeId: number,
+    entries: Array<{ keyIdx: number; globalStrIdx: number }>
+  ) => {
     const headerSize = 84; // standard ResTable_type headerSize with 64-byte ResTable_config
-    const entriesStart = headerSize + 4; // 1 entry offset (uint32)
+    const entryCount = entries.length;
+    const entriesStart = headerSize + entryCount * 4;
     const entrySize = 16; // ResTable_entry (8 bytes) + Res_value (8 bytes)
-    const totalSize = entriesStart + entrySize;
+    const totalSize = entriesStart + entryCount * entrySize;
     const buf = Buffer.alloc(totalSize);
 
     buf.writeUInt16LE(0x0201, 0); // RES_TABLE_TYPE_TYPE
     buf.writeUInt16LE(headerSize, 2);
     buf.writeUInt32LE(totalSize, 4);
     buf[8] = typeId;
-    buf.writeUInt32LE(1, 12); // entryCount = 1
+    buf.writeUInt32LE(entryCount, 12);
     buf.writeUInt32LE(entriesStart, 16);
     buf.writeUInt32LE(64, 20); // ResTable_config.size = 64
 
-    // Entry 0 offset = 0
-    buf.writeUInt32LE(0, headerSize);
+    entries.forEach((entry, i) => {
+      buf.writeUInt32LE(i * entrySize, headerSize + i * 4);
+      const off = entriesStart + i * entrySize;
+      // ResTable_entry
+      buf.writeUInt16LE(8, off); // size = 8
+      buf.writeUInt16LE(0, off + 2); // flags = 0
+      buf.writeUInt32LE(entry.keyIdx, off + 4);
+      // Res_value
+      buf.writeUInt16LE(8, off + 8); // size = 8
+      buf[off + 10] = 0; // res0
+      buf[off + 11] = 0x03; // TYPE_STRING
+      buf.writeUInt32LE(entry.globalStrIdx, off + 12);
+    });
 
-    // ResTable_entry at entriesStart
-    buf.writeUInt16LE(8, entriesStart); // size = 8
-    buf.writeUInt16LE(0, entriesStart + 2); // flags = 0
-    buf.writeUInt32LE(keyIdx, entriesStart + 4); // key string index
-
-    // Res_value at entriesStart + 8
-    buf.writeUInt16LE(8, entriesStart + 8); // size = 8
-    buf[entriesStart + 10] = 0; // res0
-    buf[entriesStart + 11] = 0x03; // TYPE_STRING
-    buf.writeUInt32LE(globalStrIdx, entriesStart + 12);
     return buf;
   };
 
   const pkgBodyChunks = [
     typePool,
     keyPool,
-    buildTypeSpecChunk(1),
-    buildTypeChunk(1, 0, 0), // 0x7f010000 -> drawable/ic_launcher -> globalStr[0]
-    buildTypeSpecChunk(2),
-    buildTypeChunk(2, 1, 1), // 0x7f020000 -> string/app_name -> globalStr[1]
+    buildTypeSpecChunk(1, 2),
+    buildTypeChunk(1, [
+      { keyIdx: 0, globalStrIdx: 0 }, // 0x7f010000 -> drawable/ic_launcher
+      { keyIdx: 1, globalStrIdx: 1 }, // 0x7f010001 -> drawable/tv_banner
+    ]),
+    buildTypeSpecChunk(2, 1),
+    buildTypeChunk(2, [{ keyIdx: 2, globalStrIdx: 2 }]), // 0x7f020000 -> string/app_name
   ];
   const pkgBody = Buffer.concat(pkgBodyChunks);
 
@@ -404,7 +519,7 @@ function buildResourcesArsc(): Buffer {
   pkgHeader.writeUInt32LE(typeStringsOffset, 268);
   pkgHeader.writeUInt32LE(2, 272); // lastPublicType
   pkgHeader.writeUInt32LE(keyStringsOffset, 276);
-  pkgHeader.writeUInt32LE(2, 280); // lastPublicKey
+  pkgHeader.writeUInt32LE(3, 280); // lastPublicKey
   pkgHeader.writeUInt32LE(0, 284); // typeIdOffset
 
   const tableHeaderSize = 12;
@@ -485,6 +600,49 @@ function buildBinaryManifestXml(): Buffer {
         ],
       },
       {
+        tag: 'uses-permission',
+        attrs: [
+          {
+            ns: ANDROID_NS,
+            name: 'name',
+            resId: 0x01010003,
+            type: 'string',
+            value: 'android.permission.MODIFY_AUDIO_SETTINGS',
+          },
+        ],
+      },
+      {
+        tag: 'uses-permission',
+        attrs: [
+          {
+            ns: ANDROID_NS,
+            name: 'name',
+            resId: 0x01010003,
+            type: 'string',
+            value: 'android.permission.POST_NOTIFICATIONS',
+          },
+        ],
+      },
+      {
+        tag: 'uses-permission',
+        attrs: [
+          {
+            ns: ANDROID_NS,
+            name: 'name',
+            resId: 0x01010003,
+            type: 'string',
+            value: 'android.permission.VIBRATE',
+          },
+        ],
+      },
+      {
+        tag: 'uses-feature',
+        attrs: [
+          { ns: ANDROID_NS, name: 'name', resId: 0x01010003, type: 'string', value: 'android.hardware.microphone' },
+          { ns: ANDROID_NS, name: 'required', resId: 0x01010281, type: 'bool', value: false },
+        ],
+      },
+      {
         tag: 'uses-feature',
         attrs: [
           { ns: ANDROID_NS, name: 'name', resId: 0x01010003, type: 'string', value: 'android.hardware.touchscreen' },
@@ -517,7 +675,7 @@ function buildBinaryManifestXml(): Buffer {
           },
           { ns: ANDROID_NS, name: 'label', resId: 0x01010001, type: 'ref', value: 0x7f020000 },
           { ns: ANDROID_NS, name: 'icon', resId: 0x01010002, type: 'ref', value: 0x7f010000 },
-          { ns: ANDROID_NS, name: 'banner', resId: 0x010103f2, type: 'ref', value: 0x7f010000 },
+          { ns: ANDROID_NS, name: 'banner', resId: 0x010103f2, type: 'ref', value: 0x7f010001 },
           { ns: ANDROID_NS, name: 'hardwareAccelerated', resId: 0x010102d3, type: 'bool', value: true },
           { ns: ANDROID_NS, name: 'usesCleartextTraffic', resId: 0x010104ec, type: 'bool', value: true },
         ],
@@ -747,6 +905,8 @@ interface DexMethodSpec {
 function buildClassesDex(startUrl: string): Buffer {
   const MAIN_CLASS = 'Lcom/burg/anime/MainActivity;';
   const SUPER_CLASS = 'Landroid/app/Activity;';
+  const CHROME_CLIENT_CLASS = 'Lcom/burg/anime/BurgWebChromeClient;';
+  const CHROME_CLIENT_SUPER = 'Landroid/webkit/WebChromeClient;';
 
   // Instruction opcodes helpers
   const op10x = (op: number) => [op & 0xff];
@@ -789,9 +949,13 @@ function buildClassesDex(startUrl: string): Buffer {
   };
 
   // Register plan:
-  // Methods (<init>, onCreate, onBackPressed) are defined concisely below.
-  const methodsSpec: DexMethodSpec[] = [
+  // Methods across MainActivity & BurgWebChromeClient are defined concisely below.
+  interface ClassMethodSpec extends DexMethodSpec {
+    cls: string;
+  }
+  const methodsSpec: ClassMethodSpec[] = [
     {
+      cls: MAIN_CLASS,
       name: '<init>',
       ret: 'V',
       params: [],
@@ -807,6 +971,7 @@ function buildClassesDex(startUrl: string): Buffer {
       ],
     },
     {
+      cls: MAIN_CLASS,
       name: 'onBackPressed',
       ret: 'V',
       params: [],
@@ -850,6 +1015,7 @@ function buildClassesDex(startUrl: string): Buffer {
       },
     },
     {
+      cls: MAIN_CLASS,
       name: 'onCreate',
       ret: 'V',
       params: ['Landroid/os/Bundle;'],
@@ -890,9 +1056,9 @@ function buildClassesDex(startUrl: string): Buffer {
         const setWvc = method('Landroid/webkit/WebView;', 'setWebViewClient', 'V', [
           'Landroid/webkit/WebViewClient;',
         ]);
-        const wccCtor = method('Landroid/webkit/WebChromeClient;', '<init>', 'V', []);
+        const wccCtor = method(CHROME_CLIENT_CLASS, '<init>', 'V', []);
         const setWcc = method('Landroid/webkit/WebView;', 'setWebChromeClient', 'V', [
-          'Landroid/webkit/WebChromeClient;',
+          CHROME_CLIENT_SUPER,
         ]);
         const addJsIf = method('Landroid/webkit/WebView;', 'addJavascriptInterface', 'V', [
           'Ljava/lang/Object;',
@@ -938,12 +1104,12 @@ function buildClassesDex(startUrl: string): Buffer {
         insns.push(...op35c(0x6e, setMediaGesture, [1, 3]));
         insns.push(...op35c(0x6e, setMixedContent, [1, 3]));
 
-        // Append custom BURG-Android-APK/2.4.0 user-agent token (with null safety check)
+        // Append custom BURG-Android-APK/2.4.1 user-agent token (with null safety check)
         insns.push(...op35c(0x6e, getUserAgent, [1]));
         insns.push(...op11x(0x0c, 4));
         const ifUaNullIdx = insns.length;
         insns.push(...op21t(0x38, 4, 0)); // if-eqz v4, skipUa
-        insns.push(...op21c(0x1a, 2, str(' BURG-Android-APK/2.4.0')));
+        insns.push(...op21c(0x1a, 2, str(' BURG-Android-APK/2.4.1')));
         insns.push(...op35c(0x6e, strConcat, [4, 2]));
         insns.push(...op11x(0x0c, 4));
         insns.push(...op35c(0x6e, setUserAgent, [1, 4]));
@@ -955,7 +1121,7 @@ function buildClassesDex(startUrl: string): Buffer {
         insns.push(...op35c(0x70, wvcCtor, [4]));
         insns.push(...op35c(0x6e, setWvc, [0, 4]));
 
-        insns.push(...op21c(0x22, 4, type('Landroid/webkit/WebChromeClient;')));
+        insns.push(...op21c(0x22, 4, type(CHROME_CLIENT_CLASS)));
         insns.push(...op35c(0x70, wccCtor, [4]));
         insns.push(...op35c(0x6e, setWcc, [0, 4]));
 
@@ -974,19 +1140,68 @@ function buildClassesDex(startUrl: string): Buffer {
         return insns;
       },
     },
+    {
+      cls: CHROME_CLIENT_CLASS,
+      name: '<init>',
+      ret: 'V',
+      params: [],
+      accessFlags: 0x10001, // ACC_PUBLIC | ACC_CONSTRUCTOR
+      registersSize: 1, // p0 = v0
+      insSize: 1,
+      outsSize: 1,
+      assemble: ({ method }) => [
+        ...op35c(0x70, method(CHROME_CLIENT_SUPER, '<init>', 'V', []), [0]),
+        ...op10x(0x0e),
+      ],
+    },
+    {
+      cls: CHROME_CLIENT_CLASS,
+      name: 'onPermissionRequest',
+      ret: 'V',
+      params: ['Landroid/webkit/PermissionRequest;'],
+      accessFlags: 0x0001, // ACC_PUBLIC
+      registersSize: 3, // local v0; p0 = v1, p1 = v2
+      insSize: 2,
+      outsSize: 2,
+      assemble: ({ method }) => {
+        const getResources = method('Landroid/webkit/PermissionRequest;', 'getResources', '[Ljava/lang/String;', []);
+        const grantPerm = method('Landroid/webkit/PermissionRequest;', 'grant', 'V', ['[Ljava/lang/String;']);
+        const insns: number[] = [];
+        const ifNullIdx = insns.length;
+        // if-eqz v2, +retLabel (patched below)
+        insns.push(...op21t(0x38, 2, 0));
+        // v0 = p1.getResources()
+        insns.push(...op35c(0x6e, getResources, [2]));
+        insns.push(...op11x(0x0c, 0));
+        // p1.grant(v0)
+        insns.push(...op35c(0x6e, grantPerm, [2, 0]));
+        const retLabel = insns.length;
+        insns[ifNullIdx + 1] = (retLabel - ifNullIdx) & 0xffff;
+        insns.push(...op10x(0x0e));
+        return insns;
+      },
+    },
   ];
 
   // Collect all symbols first via a dry symbol registration pass
   const stringSet = new Set<string>([
     MAIN_CLASS,
     SUPER_CLASS,
+    CHROME_CLIENT_CLASS,
+    CHROME_CLIENT_SUPER,
     'BurgNativeApp',
-    ' BURG-Android-APK/2.4.0',
+    ' BURG-Android-APK/2.4.1',
     startUrl,
     'webView',
     'Landroid/webkit/WebView;',
   ]);
-  const typeSet = new Set<string>([MAIN_CLASS, SUPER_CLASS, 'Landroid/webkit/WebView;']);
+  const typeSet = new Set<string>([
+    MAIN_CLASS,
+    SUPER_CLASS,
+    CHROME_CLIENT_CLASS,
+    CHROME_CLIENT_SUPER,
+    'Landroid/webkit/WebView;',
+  ]);
   const protoKeySet = new Map<string, { ret: string; params: string[]; shorty: string }>();
   const fieldKeySet = new Map<string, { cls: string; name: string; t: string }>();
   const methodKeySet = new Map<string, { cls: string; name: string; ret: string; params: string[] }>();
@@ -1021,7 +1236,7 @@ function buildClassesDex(startUrl: string): Buffer {
 
   addField(MAIN_CLASS, 'webView', 'Landroid/webkit/WebView;');
   for (const m of methodsSpec) {
-    addMethod(MAIN_CLASS, m.name, m.ret, m.params);
+    addMethod(m.cls, m.name, m.ret, m.params);
     m.assemble({
       str: (s) => {
         stringSet.add(s);
@@ -1111,16 +1326,23 @@ function buildClassesDex(startUrl: string): Buffer {
     });
     return {
       spec,
-      dexMethodIdx: methodIdx(MAIN_CLASS, spec.name, spec.ret, spec.params),
+      dexMethodIdx: methodIdx(spec.cls, spec.name, spec.ret, spec.params),
       insns,
     };
   });
 
-  const directMethods = compiledMethods
-    .filter((m) => m.spec.name === '<init>')
+  const mainDirectMethods = compiledMethods
+    .filter((m) => m.spec.cls === MAIN_CLASS && m.spec.name === '<init>')
     .sort((a, b) => a.dexMethodIdx - b.dexMethodIdx);
-  const virtualMethods = compiledMethods
-    .filter((m) => m.spec.name !== '<init>')
+  const mainVirtualMethods = compiledMethods
+    .filter((m) => m.spec.cls === MAIN_CLASS && m.spec.name !== '<init>')
+    .sort((a, b) => a.dexMethodIdx - b.dexMethodIdx);
+
+  const chromeDirectMethods = compiledMethods
+    .filter((m) => m.spec.cls === CHROME_CLIENT_CLASS && m.spec.name === '<init>')
+    .sort((a, b) => a.dexMethodIdx - b.dexMethodIdx);
+  const chromeVirtualMethods = compiledMethods
+    .filter((m) => m.spec.cls === CHROME_CLIENT_CLASS && m.spec.name !== '<init>')
     .sort((a, b) => a.dexMethodIdx - b.dexMethodIdx);
 
   // Layout DEX sections after header (0x70 = 112 bytes)
@@ -1131,7 +1353,7 @@ function buildClassesDex(startUrl: string): Buffer {
   const fieldIdsOff = protoIdsOff + protos.length * 12;
   const methodIdsOff = fieldIdsOff + fields.length * 8;
   const classDefsOff = methodIdsOff + methods.length * 8;
-  const dataOff = classDefsOff + 32; // 1 class_def
+  const dataOff = classDefsOff + 32 * 2; // 2 class_defs
 
   const dataChunks: Buffer[] = [];
   let dataCursor = dataOff;
@@ -1166,7 +1388,7 @@ function buildClassesDex(startUrl: string): Buffer {
 
   // 2) code_item items (4-byte aligned)
   const methodCodeOffs = new Map<number, number>();
-  for (const cm of [...directMethods, ...virtualMethods]) {
+  for (const cm of [...mainDirectMethods, ...mainVirtualMethods, ...chromeDirectMethods, ...chromeVirtualMethods]) {
     alignData4();
     const codeBuf = Buffer.alloc(16 + cm.insns.length * 2);
     codeBuf.writeUInt16LE(cm.spec.registersSize, 0);
@@ -1187,31 +1409,53 @@ function buildClassesDex(startUrl: string): Buffer {
     return pushData(entry);
   });
 
-  // 4) class_data_item (no static fields, 1 instance field, 1 direct method, 2 virtual methods)
-  const classDataBytes: number[] = [
-    ...encodeUleb128(0), // static_fields_size
-    ...encodeUleb128(1), // instance_fields_size
-    ...encodeUleb128(directMethods.length),
-    ...encodeUleb128(virtualMethods.length),
-    // instance field: webView
+  // 4a) MainActivity class_data_item (0 static, 1 instance field, 1 direct method, 2 virtual methods)
+  const mainClassDataBytes: number[] = [
+    ...encodeUleb128(0),
+    ...encodeUleb128(1),
+    ...encodeUleb128(mainDirectMethods.length),
+    ...encodeUleb128(mainVirtualMethods.length),
     ...encodeUleb128(fieldIdx(MAIN_CLASS, 'webView', 'Landroid/webkit/WebView;')),
     ...encodeUleb128(0x0002), // ACC_PRIVATE
   ];
   let prevM = 0;
-  for (const dm of directMethods) {
-    classDataBytes.push(...encodeUleb128(dm.dexMethodIdx - prevM));
-    classDataBytes.push(...encodeUleb128(dm.spec.accessFlags));
-    classDataBytes.push(...encodeUleb128(methodCodeOffs.get(dm.dexMethodIdx) || 0));
+  for (const dm of mainDirectMethods) {
+    mainClassDataBytes.push(...encodeUleb128(dm.dexMethodIdx - prevM));
+    mainClassDataBytes.push(...encodeUleb128(dm.spec.accessFlags));
+    mainClassDataBytes.push(...encodeUleb128(methodCodeOffs.get(dm.dexMethodIdx) || 0));
     prevM = dm.dexMethodIdx;
   }
   prevM = 0;
-  for (const vm of virtualMethods) {
-    classDataBytes.push(...encodeUleb128(vm.dexMethodIdx - prevM));
-    classDataBytes.push(...encodeUleb128(vm.spec.accessFlags));
-    classDataBytes.push(...encodeUleb128(methodCodeOffs.get(vm.dexMethodIdx) || 0));
+  for (const vm of mainVirtualMethods) {
+    mainClassDataBytes.push(...encodeUleb128(vm.dexMethodIdx - prevM));
+    mainClassDataBytes.push(...encodeUleb128(vm.spec.accessFlags));
+    mainClassDataBytes.push(...encodeUleb128(methodCodeOffs.get(vm.dexMethodIdx) || 0));
     prevM = vm.dexMethodIdx;
   }
-  const classDataOff = pushData(Buffer.from(classDataBytes));
+  const mainClassDataOff = pushData(Buffer.from(mainClassDataBytes));
+
+  // 4b) BurgWebChromeClient class_data_item (0 static, 0 instance fields, 1 direct method, 1 virtual method)
+  const chromeClassDataBytes: number[] = [
+    ...encodeUleb128(0),
+    ...encodeUleb128(0),
+    ...encodeUleb128(chromeDirectMethods.length),
+    ...encodeUleb128(chromeVirtualMethods.length),
+  ];
+  prevM = 0;
+  for (const dm of chromeDirectMethods) {
+    chromeClassDataBytes.push(...encodeUleb128(dm.dexMethodIdx - prevM));
+    chromeClassDataBytes.push(...encodeUleb128(dm.spec.accessFlags));
+    chromeClassDataBytes.push(...encodeUleb128(methodCodeOffs.get(dm.dexMethodIdx) || 0));
+    prevM = dm.dexMethodIdx;
+  }
+  prevM = 0;
+  for (const vm of chromeVirtualMethods) {
+    chromeClassDataBytes.push(...encodeUleb128(vm.dexMethodIdx - prevM));
+    chromeClassDataBytes.push(...encodeUleb128(vm.spec.accessFlags));
+    chromeClassDataBytes.push(...encodeUleb128(methodCodeOffs.get(vm.dexMethodIdx) || 0));
+    prevM = vm.dexMethodIdx;
+  }
+  const chromeClassDataOff = pushData(Buffer.from(chromeClassDataBytes));
 
   // 5) map_list (4-byte aligned)
   alignData4();
@@ -1222,9 +1466,9 @@ function buildClassesDex(startUrl: string): Buffer {
     { type: 0x0003, size: protos.length, off: protoIdsOff },
     { type: 0x0004, size: fields.length, off: fieldIdsOff },
     { type: 0x0005, size: methods.length, off: methodIdsOff },
-    { type: 0x0006, size: 1, off: classDefsOff },
+    { type: 0x0006, size: 2, off: classDefsOff },
     { type: 0x1001, size: Array.from(protoParamOffs.values()).filter((o) => o > 0).length, off: dataOff },
-    { type: 0x2000, size: 1, off: classDataOff },
+    { type: 0x2000, size: 2, off: mainClassDataOff },
     { type: 0x2001, size: compiledMethods.length, off: Array.from(methodCodeOffs.values())[0] || dataOff },
     { type: 0x2002, size: strings.length, off: stringDataOffs[0] || dataOff },
   ];
@@ -1263,7 +1507,7 @@ function buildClassesDex(startUrl: string): Buffer {
   dex.writeUInt32LE(fieldIdsOff, 84);
   dex.writeUInt32LE(methods.length, 88);
   dex.writeUInt32LE(methodIdsOff, 92);
-  dex.writeUInt32LE(1, 96); // class_defs_size
+  dex.writeUInt32LE(2, 96); // class_defs_size
   dex.writeUInt32LE(classDefsOff, 100);
   dex.writeUInt32LE(fileSize - dataOff, 104); // data_size
   dex.writeUInt32LE(dataOff, 108);
@@ -1289,15 +1533,26 @@ function buildClassesDex(startUrl: string): Buffer {
     dex.writeUInt32LE(strIdx(m.name), o + 4);
   });
 
-  // class_def_item (32 bytes)
+  // class_def_item[0]: MainActivity
   dex.writeUInt32LE(typeIdx(MAIN_CLASS), classDefsOff);
   dex.writeUInt32LE(0x0001, classDefsOff + 4); // ACC_PUBLIC
   dex.writeUInt32LE(typeIdx(SUPER_CLASS), classDefsOff + 8);
   dex.writeUInt32LE(0xffffffff, classDefsOff + 12); // NO_INDEX interfaces
   dex.writeUInt32LE(0xffffffff, classDefsOff + 16); // NO_INDEX source file
   dex.writeUInt32LE(0, classDefsOff + 20); // annotations_off
-  dex.writeUInt32LE(classDataOff, classDefsOff + 24);
+  dex.writeUInt32LE(mainClassDataOff, classDefsOff + 24);
   dex.writeUInt32LE(0, classDefsOff + 28); // static_values_off
+
+  // class_def_item[1]: BurgWebChromeClient
+  const chromeDefOff = classDefsOff + 32;
+  dex.writeUInt32LE(typeIdx(CHROME_CLIENT_CLASS), chromeDefOff);
+  dex.writeUInt32LE(0x0001, chromeDefOff + 4); // ACC_PUBLIC
+  dex.writeUInt32LE(typeIdx(CHROME_CLIENT_SUPER), chromeDefOff + 8);
+  dex.writeUInt32LE(0xffffffff, chromeDefOff + 12); // NO_INDEX interfaces
+  dex.writeUInt32LE(0xffffffff, chromeDefOff + 16); // NO_INDEX source file
+  dex.writeUInt32LE(0, chromeDefOff + 20); // annotations_off
+  dex.writeUInt32LE(chromeClassDataOff, chromeDefOff + 24);
+  dex.writeUInt32LE(0, chromeDefOff + 28); // static_values_off
 
   Buffer.concat(dataChunks).copy(dex, dataOff);
 
@@ -1359,7 +1614,7 @@ function computeApkV2ContentDigest(entriesData: Buffer, centralDir: Buffer, eocd
 
 function buildSignedApkArchive(rawEntries: ApkZipEntry[], creds: SigningCredentials): Buffer {
   // Generate v1 JAR signature files: MANIFEST.MF, CERT.SF, CERT.RSA
-  const manifestLines = ['Manifest-Version: 1.0', 'Created-By: BURG APK Builder 2.4.0', ''];
+  const manifestLines = ['Manifest-Version: 1.0', 'Created-By: BURG APK Builder 2.4.1', ''];
   for (const e of rawEntries) {
     const digestB64 = crypto.createHash('sha256').update(e.data).digest('base64');
     manifestLines.push(`Name: ${e.name}`);
@@ -1371,7 +1626,7 @@ function buildSignedApkArchive(rawEntries: ApkZipEntry[], creds: SigningCredenti
 
   const sfLines = [
     'Signature-Version: 1.0',
-    'Created-By: BURG APK Builder 2.4.0',
+    'Created-By: BURG APK Builder 2.4.1',
     `SHA-256-Digest-Manifest: ${manifestSha256B64}`,
     'X-Android-APK-Signed: 2',
     '',
@@ -1567,12 +1822,14 @@ export function buildUniversalApk(originUrl: string): UniversalApkBuildResult {
   const resourcesArsc = buildResourcesArsc();
   const classesDex = buildClassesDex(startUrl);
   const iconPng = buildBurgLauncherIconPng();
+  const tvBannerPng = buildBurgTvBannerPng();
 
   const buffer = buildSignedApkArchive(
     [
       { name: 'AndroidManifest.xml', data: manifestXml, compress: true },
       { name: 'classes.dex', data: classesDex, compress: true },
       { name: 'res/drawable/ic_launcher.png', data: iconPng, compress: false },
+      { name: 'res/drawable/tv_banner.png', data: tvBannerPng, compress: false },
       { name: 'resources.arsc', data: resourcesArsc, compress: false },
     ],
     creds

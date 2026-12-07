@@ -25,6 +25,7 @@ interface ScheduleViewProps {
   syncError: string | null;
   syncSourceLabel?: string;
   reminderIds: string[];
+  liveAiringRemindersEnabled?: boolean;
   onSyncSchedule: () => void;
   onToggleReminder: (item: WeeklyScheduleItem) => void;
   onSelectTitle: (title: MediaTitle) => void;
@@ -114,6 +115,7 @@ export function ScheduleView({
   syncError,
   syncSourceLabel = 'Kitsu · Jikan',
   reminderIds,
+  liveAiringRemindersEnabled = true,
   onSyncSchedule,
   onToggleReminder,
   onSelectTitle,
@@ -125,13 +127,21 @@ export function ScheduleView({
   );
   const [syncedOnlyFilter, setSyncedOnlyFilter] = useState(false);
 
-  // Pull-to-refresh + horizontal day swipe refs/state
+  // Pull-to-refresh + horizontal day swipe refs/state (no per-pixel React re-renders)
   const touchStartRef = useRef<{ x: number; y: number; atTop: boolean } | null>(null);
-  const [pullDistance, setPullDistance] = useState(0);
+  const pullDistanceRef = useRef(0);
+  const pullBannerRef = useRef<HTMLDivElement>(null);
+  const pullRafRef = useRef<number | null>(null);
+  const [pullUiState, setPullUiState] = useState<'idle' | 'pulling' | 'ready'>('idle');
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (pullRafRef.current !== null) {
+        window.cancelAnimationFrame(pullRafRef.current);
+      }
+    };
   }, []);
 
   const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
@@ -178,7 +188,20 @@ export function ScheduleView({
       dy > 10 &&
       Math.abs(dy) > Math.abs(dx) * 1.4
     ) {
-      setPullDistance(Math.min(76, Math.round(dy * 0.45)));
+      const nextDist = Math.min(76, Math.round(dy * 0.45));
+      pullDistanceRef.current = nextDist;
+      const nextState = nextDist >= 50 ? 'ready' : nextDist > 8 ? 'pulling' : 'idle';
+      if (nextState !== pullUiState) {
+        setPullUiState(nextState);
+      }
+      if (pullRafRef.current === null) {
+        pullRafRef.current = window.requestAnimationFrame(() => {
+          pullRafRef.current = null;
+          if (pullBannerRef.current) {
+            pullBannerRef.current.style.height = `${Math.min(48, pullDistanceRef.current)}px`;
+          }
+        });
+      }
     }
   };
 
@@ -188,12 +211,16 @@ export function ScheduleView({
     const start = touchStartRef.current;
     touchStartRef.current = null;
 
-    if (pullDistance >= 50 && !isSyncing) {
-      setPullDistance(0);
+    const currentPull = pullDistanceRef.current;
+    pullDistanceRef.current = 0;
+    if (pullUiState !== 'idle') {
+      setPullUiState('idle');
+    }
+
+    if (currentPull >= 50 && !isSyncing) {
       onSyncSchedule();
       return;
     }
-    setPullDistance(0);
 
     if (!touch) return;
     const dx = touch.clientX - start.x;
@@ -217,16 +244,17 @@ export function ScheduleView({
     >
       <div className="w-full max-w-[430px] mx-auto px-3.5 pt-4 pb-24 space-y-4">
         {/* Pull to refresh feedback indicator */}
-        {pullDistance > 8 && (
+        {pullUiState !== 'idle' && (
           <div
-            style={{ height: `${Math.min(48, pullDistance)}px` }}
-            className="flex items-center justify-center gap-2 text-xs font-semibold text-[#F47521] transition-all overflow-hidden"
+            ref={pullBannerRef}
+            style={{ height: `${Math.min(48, pullDistanceRef.current)}px` }}
+            className="flex items-center justify-center gap-2 text-xs font-semibold text-[#F47521] overflow-hidden"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 ${pullDistance >= 50 ? 'animate-spin' : ''}`}
+              className={`w-3.5 h-3.5 ${pullUiState === 'ready' ? 'animate-spin' : ''}`}
             />
             <span>
-              {pullDistance >= 50
+              {pullUiState === 'ready'
                 ? 'Release to sync schedule'
                 : 'Pull to refresh'}
             </span>
@@ -338,6 +366,15 @@ export function ScheduleView({
                 {syncedOnlyFilter ? 'Watching Only ✓' : 'Watching Only'}
               </button>
             </div>
+
+            {!liveAiringRemindersEnabled && reminderIds.length > 0 && (
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 flex items-center gap-2">
+                <Bell className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  {reminderIds.length} schedule reminder{reminderIds.length === 1 ? '' : 's'} saved — enable Live Airing Reminders in Settings → Notifications to receive pop-up alerts.
+                </span>
+              </div>
+            )}
 
             {syncError && (
               <div className="rounded-2xl bg-rose-950/40 border border-rose-800/60 p-3 flex items-center justify-between gap-2 text-xs text-rose-200">

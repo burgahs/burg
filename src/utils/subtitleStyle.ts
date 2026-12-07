@@ -152,9 +152,26 @@ function parseVttTimestamp(raw: string): number {
   return Number(cleaned) || 0;
 }
 
+function decodeSubtitleEntities(text: string): string {
+  return text
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;|&#x0*27;/gi, "'")
+    .replace(/&#0*34;|&#x0*22;/gi, '"')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
+    });
+}
+
 export function parseWebVttCues(vttContent: string): ParsedSubtitleCue[] {
   if (!vttContent || typeof vttContent !== 'string') return [];
-  const normalized = vttContent.replace(/\r\n?/g, '\n');
+  const normalized = vttContent
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n');
   const blocks = normalized.split(/\n{2,}/);
   const cues: ParsedSubtitleCue[] = [];
 
@@ -164,7 +181,17 @@ export function parseWebVttCues(vttContent: string): ParsedSubtitleCue[] {
       .map((l) => l.trim())
       .filter(Boolean);
     if (lines.length === 0) continue;
-    if (lines[0].startsWith('WEBVTT') || lines[0].startsWith('NOTE') || lines[0].startsWith('STYLE') || lines[0].startsWith('REGION')) continue;
+    if (
+      lines[0].startsWith('WEBVTT') ||
+      lines[0].startsWith('NOTE') ||
+      lines[0].startsWith('STYLE') ||
+      lines[0].startsWith('REGION') ||
+      lines[0].startsWith('X-TIMESTAMP-MAP') ||
+      lines[0].startsWith('Kind:') ||
+      lines[0].startsWith('Language:')
+    ) {
+      continue;
+    }
 
     const timeLineIdx = lines.findIndex((line) => line.includes('-->'));
     if (timeLineIdx < 0) continue;
@@ -172,14 +199,16 @@ export function parseWebVttCues(vttContent: string): ParsedSubtitleCue[] {
     const [rawStart, rawEndPart] = timeLine.split('-->');
     if (!rawStart || !rawEndPart) continue;
     const rawEnd = rawEndPart.trim().split(/\s+/)[0] || '';
-    const start = parseVttTimestamp(rawStart);
-    const end = parseVttTimestamp(rawEnd);
-    const text = lines
+    const start = Math.max(0, parseVttTimestamp(rawStart));
+    const end = Math.max(0, parseVttTimestamp(rawEnd));
+    const rawText = lines
       .slice(timeLineIdx + 1)
+      .filter((line) => !line.startsWith('X-TIMESTAMP-MAP'))
       .join('\n')
       .replace(/<[^>]+>/g, '')
       .replace(/\{\\[^}]*\}/g, '')
       .trim();
+    const text = decodeSubtitleEntities(rawText).trim();
 
     if (text && end > start) {
       cues.push({ start, end, text });

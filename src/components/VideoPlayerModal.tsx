@@ -12,6 +12,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  FastForward,
   List,
   Loader2,
   Maximize2,
@@ -381,21 +382,32 @@ function getBufferProfile(
   bufferSize: AppSettings['bufferSize'],
   lowEnd: boolean
 ): { maxBufferLength: number; maxMaxBufferLength: number; backBufferLength: number } {
-  if (bufferSize === 'Small') {
+  const raw = String(bufferSize || 'Automatic');
+  if (raw === '5s') {
+    return { maxBufferLength: 5, maxMaxBufferLength: 10, backBufferLength: 5 };
+  }
+  if (raw === '10s' || raw === 'Small') {
     return { maxBufferLength: 10, maxMaxBufferLength: 20, backBufferLength: 8 };
   }
-  if (bufferSize === 'Medium') {
+  if (raw === '20s' || raw === 'Medium') {
     return {
-      maxBufferLength: lowEnd ? 16 : 20,
-      maxMaxBufferLength: lowEnd ? 32 : 40,
-      backBufferLength: lowEnd ? 10 : 16,
+      maxBufferLength: 20,
+      maxMaxBufferLength: 40,
+      backBufferLength: lowEnd ? 10 : 14,
     };
   }
-  if (bufferSize === 'Large') {
+  if (raw === '30s') {
     return {
-      maxBufferLength: lowEnd ? 24 : 45,
-      maxMaxBufferLength: lowEnd ? 48 : 90,
-      backBufferLength: lowEnd ? 16 : 30,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      backBufferLength: lowEnd ? 14 : 18,
+    };
+  }
+  if (raw === '60s' || raw === 'Large') {
+    return {
+      maxBufferLength: 60,
+      maxMaxBufferLength: lowEnd ? 75 : 120,
+      backBufferLength: lowEnd ? 18 : 30,
     };
   }
   if (typeof navigator !== 'undefined') {
@@ -751,6 +763,8 @@ export function VideoPlayerModal({
   );
   const [streamSources, setStreamSources] = useState<StreamSource[]>([]);
   const [streamSubtitles, setStreamSubtitles] = useState<StreamSubtitle[]>([]);
+  const [streamIntro, setStreamIntro] = useState<{ start: number; end: number } | null>(null);
+  const [streamOutro, setStreamOutro] = useState<{ start: number; end: number } | null>(null);
   const [streamAudioTracks, setStreamAudioTracks] = useState<StreamAudioTrack[]>([]);
   const [audioTracksVerified, setAudioTracksVerified] = useState(false);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<HlsResolvedAudioOption[]>([]);
@@ -767,6 +781,9 @@ export function VideoPlayerModal({
   );
   const [subDelay, setSubDelay] = useState<number>(subtitleDelaySeconds);
   const [audioDelay, setAudioDelay] = useState<number>(audioDelaySeconds);
+  const [audioFxStatus, setAudioFxStatus] = useState<
+    'idle' | 'active' | 'cors-limited' | 'embed' | 'error'
+  >('idle');
   const [isHoldSpeedActive, setIsHoldSpeedActive] = useState(false);
   const [brightnessLevel, setBrightnessLevel] = useState<number>(1);
   const [volumeLevel, setVolumeLevel] = useState<number>(1);
@@ -832,6 +849,10 @@ export function VideoPlayerModal({
         window.matchMedia('(orientation: landscape)').matches
       : false
   );
+  const [portraitOverride, setPortraitOverride] = useState(false);
+  const portraitOverrideRef = useRef(false);
+  const wasNativeFullscreenRef = useRef(false);
+  const exitLandscapeToPortraitRef = useRef<() => Promise<void> | void>(() => {});
   const [reaction, setReaction] = useState<'like' | 'dislike' | null>(null);
   const [moreExpanded, setMoreExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<
@@ -845,6 +866,9 @@ export function VideoPlayerModal({
   const [menuEpisodeId, setMenuEpisodeId] = useState<string | null>(null);
   const [subtitleModalOpen, setSubtitleModalOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsVisibleRef = useRef(true);
+  controlsVisibleRef.current = controlsVisible;
+  const tapInitialControlsVisibleRef = useRef<boolean | null>(null);
   const [interactionNonce, setInteractionNonce] = useState(0);
   const [localMyList, setLocalMyList] = useState(isInMyList);
   const [resolvedRelatedTitles, setResolvedRelatedTitles] = useState<
@@ -931,6 +955,9 @@ export function VideoPlayerModal({
       setIsPlaying(false);
       if (videoRef.current) {
         videoRef.current.pause();
+      }
+      if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+        void document.exitPictureInPicture?.().catch(() => {});
       }
     }
   }, [miniPlayerEnabled, isPiP]);
@@ -1115,17 +1142,16 @@ export function VideoPlayerModal({
   const aniPmAppliedQualityRef = useRef<string | null>(null);
   const embedReqIdRef = useRef<number>(0);
 
+  const openSubAttemptKeyRef = useRef<string>('');
+
   const activeSubtitleTrackUrl = useMemo(() => {
     const pref = String(subtitleLanguage || 'English');
     if (streamSubtitles.length > 0) {
       const matched = pickBestSubtitleTrackForLanguage(streamSubtitles, pref);
       if (matched?.url) return matched.url;
     }
-    if (isEmbedStream) {
-      return '';
-    }
-    return `/api/subtitles.vtt?animeId=${encodeURIComponent(title.id)}&episode=${episode.number}&lang=${encodeURIComponent(pref)}`;
-  }, [streamSubtitles, subtitleLanguage, title.id, episode.number, isEmbedStream]);
+    return '';
+  }, [streamSubtitles, subtitleLanguage]);
 
   const playbackOptionsRef = useRef({
     autoPlay: playWhenOpened,
@@ -1496,9 +1522,6 @@ export function VideoPlayerModal({
       const targetServer =
         enabledServers.find((s) => s.id === serverId) ?? enabledServers[0];
 
-      const isAniPm = targetServer
-        ? isAniPmServer(targetServer, targetServer.link || targetServer.videoUrl)
-        : false;
       const isKnownEmbed = targetServer
         ? isEmbedVideoUrl(targetServer.link || targetServer.videoUrl)
         : false;
@@ -1519,6 +1542,8 @@ export function VideoPlayerModal({
         setSelectedServer('');
         setStreamSources([]);
         setStreamSubtitles([]);
+        setStreamIntro(null);
+        setStreamOutro(null);
         setVideoReady(false);
         setMediaDurationSeconds(null);
         setIsLoadingEpisode(false);
@@ -1537,6 +1562,8 @@ export function VideoPlayerModal({
         setIframeInstanceKey((k) => k + 1);
         setStreamSources([]);
         setStreamSubtitles([]);
+        setStreamIntro(null);
+        setStreamOutro(null);
         setStreamAudioTracks([]);
         setHlsAudioTracks([]);
         setAudioTracksVerified(false);
@@ -1549,6 +1576,8 @@ export function VideoPlayerModal({
         aniPmAppliedQualityRef.current = null;
         cleanupHls();
         destroyVideoElement(videoRef.current);
+        setStreamIntro(null);
+        setStreamOutro(null);
         setParsedSubtitleCues([]);
         setLiveSubtitleCueText('');
         setNativeTrackCueText('');
@@ -1569,8 +1598,8 @@ export function VideoPlayerModal({
 
       const triggerFallback = (errorReason?: string) => {
         if (loadRequestIdRef.current !== requestId) return;
-        // Keep AniPM or any manually chosen source strictly on its own source (never silently spoof another server)
-        if (isAniPm || manualServerSelectedRef.current) {
+        // Never silently hijack a server manually chosen by the user
+        if (manualServerSelectedRef.current) {
           clearServerWatchdog();
           clearEmbedLoadTimers();
           setIsLoadingEpisode(false);
@@ -1604,12 +1633,12 @@ export function VideoPlayerModal({
         );
       };
 
-      // Watchdog applies only to direct/API streams, never to AniPM or known embed iframes
-      if (!isKnownEmbed && !isAniPm) {
+      // Watchdog applies to all direct/API streams including AniPM HLS resolution
+      if (!isKnownEmbed) {
         serverWatchdogTimerRef.current = window.setTimeout(() => {
           controller.abort();
           triggerFallback();
-        }, 12500);
+        }, 18500);
       }
 
       try {
@@ -1759,6 +1788,22 @@ export function VideoPlayerModal({
           }
         }
 
+        const validIntro =
+          result.intro &&
+          Number.isFinite(result.intro.start) &&
+          Number.isFinite(result.intro.end) &&
+          result.intro.end > result.intro.start + 5
+            ? { start: Math.max(0, result.intro.start), end: result.intro.end }
+            : null;
+        const validOutro =
+          result.outro &&
+          Number.isFinite(result.outro.start) &&
+          Number.isFinite(result.outro.end) &&
+          result.outro.end > result.outro.start + 5
+            ? { start: Math.max(0, result.outro.start), end: result.outro.end }
+            : null;
+        setStreamIntro(validIntro);
+        setStreamOutro(validOutro);
         setStreamSources(result.sources);
         if (result.sources.some((s) => isEmbedVideoUrl(s.url))) {
           clearServerWatchdog();
@@ -1776,12 +1821,7 @@ export function VideoPlayerModal({
         clearServerWatchdog();
         clearEmbedLoadTimers();
         const errMessage = err instanceof Error ? err.message : undefined;
-        if (isAniPm) {
-          setIsLoadingEpisode(false);
-          setEmbedError(errMessage || 'AniPM stream failed to load.');
-        } else {
-          triggerFallback(errMessage);
-        }
+        triggerFallback(errMessage);
       }
     },
     [
@@ -1909,6 +1949,7 @@ export function VideoPlayerModal({
       });
       hlsInstance.currentLevel = bestIndex;
       hlsInstance.nextLevel = bestIndex;
+      hlsInstance.loadLevel = bestIndex;
     },
     []
   );
@@ -2204,7 +2245,7 @@ export function VideoPlayerModal({
       enableWorker: true,
       lowLatencyMode: false,
       startLevel: -1,
-      startFragPrefetch: bufferSize !== 'Small',
+      startFragPrefetch: true,
       capLevelToPlayerSize: lowEndDevice,
       maxBufferLength: bufProfile.maxBufferLength,
       maxMaxBufferLength: bufProfile.maxMaxBufferLength,
@@ -2221,12 +2262,12 @@ export function VideoPlayerModal({
       nudgeOffset: 0.1,
       nudgeMaxRetry: 5,
       maxFragLookUpTolerance: 0.25,
-      manifestLoadingTimeOut: 9000,
-      levelLoadingTimeOut: 9000,
-      fragLoadingTimeOut: 14000,
-      manifestLoadingRetryDelay: 350,
-      levelLoadingRetryDelay: 350,
-      fragLoadingRetryDelay: 350,
+      manifestLoadingTimeOut: 7000,
+      levelLoadingTimeOut: 7000,
+      fragLoadingTimeOut: 12000,
+      manifestLoadingRetryDelay: 200,
+      levelLoadingRetryDelay: 200,
+      fragLoadingRetryDelay: 200,
       manifestLoadingMaxRetry: 4,
       levelLoadingMaxRetry: 4,
       fragLoadingMaxRetry: 5,
@@ -2342,7 +2383,7 @@ export function VideoPlayerModal({
     hls.config.maxBufferLength = bufProfile.maxBufferLength;
     hls.config.maxMaxBufferLength = bufProfile.maxMaxBufferLength;
     hls.config.backBufferLength = bufProfile.backBufferLength;
-    hls.config.startFragPrefetch = bufferSize !== 'Small';
+    hls.config.startFragPrefetch = true;
   }, [bufferSize, isTvMode]);
 
   // Apply live multi-audio track switching when audioTrack changes on HLS streams
@@ -2364,11 +2405,12 @@ export function VideoPlayerModal({
     const mappedQ = mapSettingQualityToPlayer(defaultQuality);
     setQuality(mappedQ);
     playbackOptionsRef.current.preferredQuality = mappedQ;
+    applyHlsQualityLevel(hlsRef.current, mappedQ);
     if (activeIframeTypeRef.current === 'anipm' && aniPmReadyRef.current) {
       aniPmAppliedQualityRef.current = mappedQ;
       postEmbedCommand('quality', mappedQ);
     }
-  }, [defaultQuality, postEmbedCommand]);
+  }, [defaultQuality, applyHlsQualityLevel, postEmbedCommand]);
 
   useEffect(() => {
     setPlaybackSpeed(parsedInitialSpeed);
@@ -2455,14 +2497,15 @@ export function VideoPlayerModal({
   ]);
 
   // Fetch & parse real WebVTT cues whenever subtitle track URL or language changes,
-  // auto-connecting OpenSubtitles if the primary subtitle track fails or yields zero cues
+  // auto-connecting OpenSubtitles if upstream omitted the requested language or returned zero cues
   useEffect(() => {
-    if (!activeSubtitleTrackUrl) {
+    if (isEmbedStream || !activeStreamUrl || !subtitlesOn) {
       setParsedSubtitleCues([]);
       return;
     }
     const controller = new AbortController();
     const pref = String(subtitleLanguage || 'English').toLowerCase();
+    const attemptKey = `${title.id}:${episode.number}:${selectedServer}:${pref}`;
 
     const tryLoadSubUrl = async (url: string): Promise<ParsedSubtitleCue[]> => {
       if (!url) return [];
@@ -2475,18 +2518,25 @@ export function VideoPlayerModal({
 
     void (async () => {
       try {
-        const primaryCues = await tryLoadSubUrl(activeSubtitleTrackUrl);
-        if (controller.signal.aborted) return;
-        if (primaryCues.length > 0) {
-          setParsedSubtitleCues(primaryCues);
-          return;
+        if (activeSubtitleTrackUrl) {
+          const primaryCues = await tryLoadSubUrl(activeSubtitleTrackUrl);
+          if (controller.signal.aborted) return;
+          if (primaryCues.length > 0) {
+            setParsedSubtitleCues(primaryCues);
+            return;
+          }
         }
 
-        // Primary track failed or contained zero cues — query shared / OpenSubtitles sources automatically
-        const alreadyHasOpenSubtitles = streamSubtitles.some(
-          (s) => s.source === 'OpenSubtitles' && s.url === activeSubtitleTrackUrl
-        );
+        // Primary track missing, non-English, or zero cues — fetch real OpenSubtitles once per episode+language
+        const alreadyHasOpenSubtitles =
+          openSubAttemptKeyRef.current === attemptKey ||
+          (activeSubtitleTrackUrl &&
+            streamSubtitles.some(
+              (s) => s.source === 'OpenSubtitles' && s.url === activeSubtitleTrackUrl
+            ));
+
         if (!alreadyHasOpenSubtitles) {
+          openSubAttemptKeyRef.current = attemptKey;
           const harvested = await getSharedSubtitles(
             title.id,
             episode.number,
@@ -2502,11 +2552,7 @@ export function VideoPlayerModal({
           if (controller.signal.aborted) return;
           if (harvested.length > 0) {
             const matched =
-              harvested.find(
-                (s) =>
-                  s.url !== activeSubtitleTrackUrl &&
-                  String(s.lang || '').toLowerCase().includes(pref)
-              ) ||
+              pickBestSubtitleTrackForLanguage(harvested, subtitleLanguage || 'English') ||
               harvested.find((s) => s.url !== activeSubtitleTrackUrl) ||
               harvested[0];
             if (matched?.url) {
@@ -2543,8 +2589,12 @@ export function VideoPlayerModal({
 
     return () => controller.abort();
   }, [
+    isEmbedStream,
+    activeStreamUrl,
+    subtitlesOn,
     activeSubtitleTrackUrl,
     subtitleLanguage,
+    selectedServer,
     title.id,
     title.title,
     title.englishTitle,
@@ -2691,18 +2741,28 @@ export function VideoPlayerModal({
 
   // Web Audio DynamicsCompressorNode + DelayNode for Volume Normalization & Audio/Video Sync Delay
   useEffect(() => {
+    if (isEmbedStream) {
+      appliedAudioDelayRef.current = 0;
+      setAudioFxStatus(normalizeAudio || audioDelay !== 0 ? 'embed' : 'idle');
+      return;
+    }
     const videoEl = videoRef.current;
-    if (!videoEl || isEmbedStream || !videoReady || !activeStreamUrl) return;
+    if (!videoEl || !videoReady || !activeStreamUrl) {
+      setAudioFxStatus('idle');
+      return;
+    }
     if (audioConnectedVideoRef.current !== videoEl) {
       audioSourceRef.current = null;
     }
     const positiveAudioDelay = Math.max(0, Math.min(5, audioDelay));
     if (!normalizeAudio && positiveAudioDelay === 0 && !audioCtxRef.current) {
       appliedAudioDelayRef.current = 0;
+      setAudioFxStatus('idle');
       return;
     }
     if (!isSameOriginMediaUrl(activeStreamUrl)) {
       appliedAudioDelayRef.current = 0;
+      setAudioFxStatus(normalizeAudio || audioDelay !== 0 ? 'cors-limited' : 'idle');
       return;
     }
 
@@ -2712,6 +2772,7 @@ export function VideoPlayerModal({
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) {
         appliedAudioDelayRef.current = 0;
+        setAudioFxStatus('error');
         return;
       }
 
@@ -2756,9 +2817,10 @@ export function VideoPlayerModal({
         source.connect(delayNode);
       }
       delayNode.connect(ctx.destination);
+      setAudioFxStatus(normalizeAudio || positiveAudioDelay > 0 ? 'active' : 'idle');
     } catch {
       appliedAudioDelayRef.current = 0;
-      // Ignore CORS-tainted media element audio graph restrictions
+      setAudioFxStatus(normalizeAudio || audioDelay !== 0 ? 'error' : 'idle');
     }
   }, [normalizeAudio, audioDelay, isEmbedStream, videoReady, activeStreamUrl, usesHlsJs]);
 
@@ -2834,7 +2896,7 @@ export function VideoPlayerModal({
         const pct = Math.min(100, Math.max(0, (clamped / Math.max(1, totalSeconds)) * 100));
         progressFillRef.current.style.width = `${pct}%`;
       }
-      if (videoRef.current && videoReady) {
+      if (videoRef.current && (videoReady || videoRef.current.readyState >= 1)) {
         try {
           videoRef.current.currentTime = clamped;
         } catch {
@@ -2900,11 +2962,17 @@ export function VideoPlayerModal({
     ) {
       return;
     }
-    if (currentSeconds < skipJumpSeconds) {
-      const target = Math.min(totalSeconds, skipJumpSeconds);
+    const introStart = streamIntro ? Math.max(0, streamIntro.start) : 0;
+    const introEnd = streamIntro ? streamIntro.end : skipJumpSeconds;
+    if (currentSeconds >= introStart && currentSeconds < introEnd - 1) {
+      const target = Math.min(totalSeconds, introEnd);
       seekToSeconds(target);
       setIntroSkipped(true);
-      showServerNotice(`Auto-skipped intro (+${skipJumpSeconds}s)`);
+      showServerNotice(
+        streamIntro
+          ? 'Auto-skipped intro'
+          : `Auto-skipped intro (+${skipJumpSeconds}s)`
+      );
     }
   }, [
     autoSkipIntro,
@@ -2912,6 +2980,7 @@ export function VideoPlayerModal({
     isLoadingEpisode,
     introSkipped,
     currentSeconds,
+    streamIntro,
     skipJumpSeconds,
     totalSeconds,
     seekToSeconds,
@@ -3241,6 +3310,17 @@ export function VideoPlayerModal({
     }
   }, [currentSeconds, totalSeconds, episode.id, watchedThreshold, onMarkEpisodeWatched]);
 
+  const canExitLandscapeToPortrait = useCallback((): boolean => {
+    if (isTvMode) return false;
+    if (isFullscreen || Boolean(document.fullscreenElement)) return true;
+    const isDesktopFineLandscape =
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 768 &&
+      window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (isDesktopFineLandscape) return false;
+    return !portraitOverrideRef.current && isLandscape;
+  }, [isTvMode, isFullscreen, isLandscape]);
+
   const handleStepBack = useCallback((): boolean => {
     if (recapOpen) {
       setRecapOpen(false);
@@ -3258,15 +3338,29 @@ export function VideoPlayerModal({
       setShowLandscapeChat(false);
       return true;
     }
+    if (canExitLandscapeToPortrait()) {
+      void exitLandscapeToPortraitRef.current();
+      return true;
+    }
     onCloseRef.current();
     return true;
-  }, [recapOpen, subtitleModalOpen, activeSheet, showLandscapeChat]);
+  }, [
+    recapOpen,
+    subtitleModalOpen,
+    activeSheet,
+    showLandscapeChat,
+    canExitLandscapeToPortrait,
+  ]);
 
   useEffect(() => {
     const onNativeBackEvent = (e: Event) => {
       if (isPiP) return;
       const hasOpenSubLayer =
-        recapOpen || subtitleModalOpen || Boolean(activeSheet) || showLandscapeChat;
+        recapOpen ||
+        subtitleModalOpen ||
+        Boolean(activeSheet) ||
+        showLandscapeChat ||
+        canExitLandscapeToPortrait();
       if (hasOpenSubLayer) {
         e.preventDefault();
       }
@@ -3274,7 +3368,15 @@ export function VideoPlayerModal({
     };
     window.addEventListener('burg:back-press', onNativeBackEvent);
     return () => window.removeEventListener('burg:back-press', onNativeBackEvent);
-  }, [isPiP, recapOpen, subtitleModalOpen, activeSheet, showLandscapeChat, handleStepBack]);
+  }, [
+    isPiP,
+    recapOpen,
+    subtitleModalOpen,
+    activeSheet,
+    showLandscapeChat,
+    canExitLandscapeToPortrait,
+    handleStepBack,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3654,10 +3756,14 @@ export function VideoPlayerModal({
 
   useEffect(() => {
     const syncOrientation = () => {
-      setIsLandscape(
+      const landscapeNow =
         window.innerWidth > window.innerHeight ||
-          window.matchMedia('(orientation: landscape)').matches
-      );
+        window.matchMedia('(orientation: landscape)').matches;
+      setIsLandscape(landscapeNow);
+      if (window.innerHeight >= window.innerWidth && portraitOverrideRef.current) {
+        portraitOverrideRef.current = false;
+        setPortraitOverride(false);
+      }
     };
     const onFsChange = () => {
       const webkitFs = Boolean(
@@ -3665,10 +3771,31 @@ export function VideoPlayerModal({
           .webkitFullscreenElement
       );
       const nativeFs = Boolean(document.fullscreenElement || webkitFs);
+      if (nativeFs) {
+        wasNativeFullscreenRef.current = true;
+      }
       setIsFullscreen(nativeFs);
       if (!nativeFs) {
+        const exitedFromNativeFs = wasNativeFullscreenRef.current;
+        wasNativeFullscreenRef.current = false;
+        const ori = screen.orientation as ScreenOrientation & {
+          lock?: (o: string) => Promise<void>;
+          unlock?: () => void;
+        };
+        if (exitedFromNativeFs && window.innerWidth > window.innerHeight) {
+          const isDesktopFine = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+          if (!isDesktopFine) {
+            portraitOverrideRef.current = true;
+            setPortraitOverride(true);
+          }
+          try {
+            void ori?.lock?.('portrait')?.catch?.(() => {});
+          } catch {
+            // Ignore orientation lock restriction
+          }
+        }
         try {
-          screen.orientation?.unlock?.();
+          ori?.unlock?.();
         } catch {
           // Ignore orientation restriction
         }
@@ -3676,7 +3803,16 @@ export function VideoPlayerModal({
       syncOrientation();
     };
     const onWebkitEndFs = () => {
+      const exitedFromNativeFs = wasNativeFullscreenRef.current;
+      wasNativeFullscreenRef.current = false;
       setIsFullscreen(false);
+      if (exitedFromNativeFs && window.innerWidth > window.innerHeight) {
+        const isDesktopFine = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+        if (!isDesktopFine) {
+          portraitOverrideRef.current = true;
+          setPortraitOverride(true);
+        }
+      }
       syncOrientation();
     };
 
@@ -3743,7 +3879,6 @@ export function VideoPlayerModal({
 
     const handlePopState = () => {
       flushProgressNow();
-      stopAllVideos();
     };
 
     window.addEventListener(STOP_ALL_VIDEOS_EVENT, pausePlayback);
@@ -3810,7 +3945,7 @@ export function VideoPlayerModal({
     }
     const timer = window.setTimeout(() => {
       setControlsVisible(false);
-    }, 3000);
+    }, 4500);
     return () => window.clearTimeout(timer);
   }, [
     controlsVisible,
@@ -3822,9 +3957,59 @@ export function VideoPlayerModal({
     interactionNonce,
   ]);
 
-  const bumpControlsActivity = () => {
+  const bumpControlsActivity = useCallback(() => {
     setInteractionNonce((n) => n + 1);
-  };
+  }, []);
+
+  const exitLandscapeToPortrait = useCallback(async () => {
+    const isDesktopFine =
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 768 &&
+      window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (!isDesktopFine) {
+      portraitOverrideRef.current = true;
+      setPortraitOverride(true);
+    }
+    wasNativeFullscreenRef.current = false;
+    setIsFullscreen(false);
+    setShowLandscapeChat(false);
+    setActiveSheet(null);
+    setSubtitleModalOpen(false);
+    setControlsVisible(true);
+    bumpControlsActivity();
+
+    const ori = screen.orientation as ScreenOrientation & {
+      lock?: (o: string) => Promise<void>;
+      unlock?: () => void;
+    };
+    const iosVideo = videoRef.current as
+      | (HTMLVideoElement & {
+          webkitExitFullscreen?: () => void;
+          webkitDisplayingFullscreen?: boolean;
+        })
+      | null;
+
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (iosVideo?.webkitDisplayingFullscreen && iosVideo?.webkitExitFullscreen) {
+        iosVideo.webkitExitFullscreen();
+      }
+    } catch {
+      // Ignore exit error
+    }
+    try {
+      await ori?.lock?.('portrait');
+    } catch {
+      // Ignore portrait lock restriction
+    }
+    try {
+      ori?.unlock?.();
+    } catch {
+      // Ignore unlock error
+    }
+  }, [bumpControlsActivity]);
+  exitLandscapeToPortraitRef.current = exitLandscapeToPortrait;
 
   const toggleFullscreen = async () => {
     const ori = screen.orientation as ScreenOrientation & {
@@ -3840,12 +4025,15 @@ export function VideoPlayerModal({
       | null;
 
     if (!isFullscreen) {
+      portraitOverrideRef.current = false;
+      setPortraitOverride(false);
       let enteredNative = false;
       const fsTarget = playerBoxRef.current || frameRef.current;
       try {
         if (!document.fullscreenElement && fsTarget?.requestFullscreen) {
           await fsTarget.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
           enteredNative = true;
+          wasNativeFullscreenRef.current = true;
         }
       } catch {
         enteredNative = false;
@@ -3854,6 +4042,7 @@ export function VideoPlayerModal({
         try {
           iosVideo.webkitEnterFullscreen();
           enteredNative = true;
+          wasNativeFullscreenRef.current = true;
         } catch {
           // Fallback to viewport 100vw x 100dvh landscape mode
         }
@@ -3866,27 +4055,7 @@ export function VideoPlayerModal({
       setIsFullscreen(true);
       bumpControlsActivity();
     } else {
-      try {
-        if (document.fullscreenElement && document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if (iosVideo?.webkitDisplayingFullscreen && iosVideo?.webkitExitFullscreen) {
-          iosVideo.webkitExitFullscreen();
-        }
-      } catch {
-        // Ignore exit error
-      }
-      try {
-        await ori?.lock?.('portrait');
-      } catch {
-        // Ignore portrait lock restriction
-      }
-      try {
-        ori?.unlock?.();
-      } catch {
-        // Ignore unlock error
-      }
-      setIsFullscreen(false);
-      bumpControlsActivity();
+      await exitLandscapeToPortrait();
     }
   };
   toggleFullscreenRef.current = toggleFullscreen;
@@ -3963,6 +4132,7 @@ export function VideoPlayerModal({
   ]);
 
   const togglePiP = async () => {
+    if (!miniPlayerEnabled) return;
     const ori = screen.orientation as ScreenOrientation & {
       lock?: (o: string) => Promise<void>;
       unlock?: () => void;
@@ -4013,7 +4183,10 @@ export function VideoPlayerModal({
   };
 
   const seekBy = (delta: number, side?: 'left' | 'right') => {
-    const baseTime = videoRef.current?.currentTime ?? currentSeconds;
+    const baseTime =
+      !isEmbedStream && videoRef.current && Number.isFinite(videoRef.current.currentTime)
+        ? videoRef.current.currentTime
+        : currentSeconds;
     seekToSeconds(baseTime + delta);
     bumpControlsActivity();
     if (side) {
@@ -4027,9 +4200,52 @@ export function VideoPlayerModal({
     }
   };
 
+  const togglePlayPause = () => {
+    const nextPlay = !isPlaying;
+    shouldPlayOnReadyRef.current = nextPlay;
+    setIsPlaying(nextPlay);
+    if (isEmbedStream) {
+      postEmbedCommand(nextPlay ? 'play' : 'pause');
+    } else if (videoRef.current) {
+      if (nextPlay) {
+        if (audioCtxRef.current?.state === 'suspended') {
+          void audioCtxRef.current.resume().catch(() => {});
+        }
+        if (videoRef.current.currentSrc || videoRef.current.src || usesHlsJs) {
+          videoRef.current.play().catch(() => {});
+        }
+      } else {
+        videoRef.current.pause();
+      }
+    }
+    bumpControlsActivity();
+  };
+
   const handleSkipIntro = () => {
-    seekToSeconds(skipJumpSeconds);
+    const baseTime =
+      !isEmbedStream && videoRef.current && Number.isFinite(videoRef.current.currentTime)
+        ? videoRef.current.currentTime
+        : liveSecondsRef.current || currentSeconds;
+    const inDetectedIntro =
+      streamIntro && baseTime >= streamIntro.start - 2 && baseTime < streamIntro.end - 1;
+    const inDetectedOutro =
+      streamOutro && baseTime >= streamOutro.start - 2 && baseTime < streamOutro.end - 1;
+    const target = inDetectedIntro
+      ? Math.min(totalSeconds, streamIntro.end)
+      : inDetectedOutro
+        ? Math.min(totalSeconds, streamOutro.end)
+        : baseTime < skipJumpSeconds - 2
+          ? Math.min(totalSeconds, skipJumpSeconds)
+          : Math.min(totalSeconds, baseTime + skipJumpSeconds);
+    seekToSeconds(target);
     setIntroSkipped(true);
+    showServerNotice(
+      inDetectedIntro
+        ? 'Skipped intro'
+        : inDetectedOutro
+          ? 'Skipped ending'
+          : `Skipped +${skipButtonLength}`
+    );
     bumpControlsActivity();
   };
 
@@ -4043,22 +4259,40 @@ export function VideoPlayerModal({
     }
   };
 
-  const handleStageTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+  const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (isPiP) return;
-    if (Date.now() - lastDragCompletedAtRef.current < 160) return;
+    lastTouchTimeRef.current = Date.now();
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button, a, input, [role="button"], [role="switch"]')) {
       return;
     }
+    if (tapInitialControlsVisibleRef.current === null) {
+      tapInitialControlsVisibleRef.current = controlsVisibleRef.current;
+    }
+  };
+
+  const handleStageTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (isPiP) return;
+    lastTouchTimeRef.current = Date.now();
+    if (e.touches.length > 0) return;
+    if (Date.now() - lastDragCompletedAtRef.current < 220) {
+      tapInitialControlsVisibleRef.current = null;
+      return;
+    }
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, a, input, [role="button"], [role="switch"]')) {
+      tapInitialControlsVisibleRef.current = null;
+      return;
+    }
     const now = Date.now();
-    lastTouchTimeRef.current = now;
     if (singleTapTimerRef.current) {
       window.clearTimeout(singleTapTimerRef.current);
       singleTapTimerRef.current = null;
     }
 
-    if (now - lastTapRef.current < 260) {
+    if (now - lastTapRef.current < 240) {
       lastTapRef.current = 0;
+      tapInitialControlsVisibleRef.current = null;
       const touch = e.changedTouches[0];
       if (touch) {
         handleStageSeekByClientX(touch.clientX);
@@ -4067,18 +4301,23 @@ export function VideoPlayerModal({
     }
 
     lastTapRef.current = now;
+    const wasVisibleOnStart = tapInitialControlsVisibleRef.current ?? controlsVisibleRef.current;
     singleTapTimerRef.current = window.setTimeout(() => {
       singleTapTimerRef.current = null;
       lastTapRef.current = 0;
-      setControlsVisible((visible) => !visible);
-      bumpControlsActivity();
-    }, 240);
+      tapInitialControlsVisibleRef.current = null;
+      const nextVisible = !wasVisibleOnStart;
+      setControlsVisible(nextVisible);
+      if (nextVisible) {
+        bumpControlsActivity();
+      }
+    }, 150);
   };
 
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isPiP) return;
-    if (Date.now() - lastTouchTimeRef.current < 450) return;
-    if (Date.now() - lastDragCompletedAtRef.current < 160) return;
+    if (Date.now() - lastTouchTimeRef.current < 900) return;
+    if (Date.now() - lastDragCompletedAtRef.current < 220) return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button, a, input, [role="button"], [role="switch"]')) {
       return;
@@ -4090,18 +4329,24 @@ export function VideoPlayerModal({
     }
 
     if (e.detail >= 2) {
+      tapInitialControlsVisibleRef.current = null;
       return;
     }
 
+    const wasVisible = tapInitialControlsVisibleRef.current ?? controlsVisibleRef.current;
     singleTapTimerRef.current = window.setTimeout(() => {
       singleTapTimerRef.current = null;
-      setControlsVisible((visible) => !visible);
-      bumpControlsActivity();
-    }, 220);
+      tapInitialControlsVisibleRef.current = null;
+      const nextVisible = !wasVisible;
+      setControlsVisible(nextVisible);
+      if (nextVisible) {
+        bumpControlsActivity();
+      }
+    }, 150);
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (isPiP || Date.now() - lastTouchTimeRef.current < 450) return;
+    if (isPiP || Date.now() - lastTouchTimeRef.current < 900) return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button, a, input, [role="button"], [role="switch"]')) {
       return;
@@ -4110,15 +4355,22 @@ export function VideoPlayerModal({
       window.clearTimeout(singleTapTimerRef.current);
       singleTapTimerRef.current = null;
     }
+    tapInitialControlsVisibleRef.current = null;
     handleStageSeekByClientX(e.clientX);
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse') {
+      lastTouchTimeRef.current = Date.now();
+    }
     if (isPiP || isEmbedStream || isLoadingEpisode || !isPlaying) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button, a, input, [role="button"], [role="switch"]')) {
       return;
+    }
+    if (tapInitialControlsVisibleRef.current === null) {
+      tapInitialControlsVisibleRef.current = controlsVisibleRef.current;
     }
 
     dragStateRef.current = {
@@ -4376,19 +4628,23 @@ export function VideoPlayerModal({
     return Array.from(set).sort((a, b) => a - b);
   }, [title.episodes]);
 
-  const isLandscapeMode = isLandscape || isFullscreen || isTvMode;
+  const isLandscapeMode = isTvMode || (!portraitOverride && (isLandscape || isFullscreen));
   const isControlledEmbed = isEmbedStream && activeIframeConfig.type === 'anipm';
   const isGenericEmbed = isEmbedStream && activeIframeConfig.type !== 'anipm';
   const arePlayerControlsShown = isGenericEmbed || controlsVisible;
+  const skipIntroWindowStart = streamIntro ? Math.max(0, streamIntro.start - 2) : 0;
+  const skipIntroWindowEnd = streamIntro
+    ? Math.max(streamIntro.end, skipJumpSeconds)
+    : Math.max(skipJumpSeconds + 15, 240);
   const showSkipIntro =
-    controlsVisible &&
     skipButtonEnabled &&
     Boolean(activeStreamUrl) &&
     !isLoadingEpisode &&
     !embedError &&
     !introSkipped &&
-    currentSeconds >= 0 &&
-    currentSeconds < skipJumpSeconds;
+    currentSeconds >= skipIntroWindowStart &&
+    currentSeconds < skipIntroWindowEnd &&
+    (isLandscapeMode || controlsVisible);
   const relativeAge = getRelativeAgeLabel(title.year);
   const popularityText = getPopularityLabel(title);
   const viewsCount = Math.max(12, episode.number * 4 + 8);
@@ -4895,8 +5151,8 @@ export function VideoPlayerModal({
                     <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#AAAAAA]">
                       Buffer Size
                     </span>
-                    <div data-tv-row="true" className="grid grid-cols-4 gap-1.5">
-                      {(['Automatic', 'Small', 'Medium', 'Large'] as const).map((buf) => (
+                    <div data-tv-row="true" className="grid grid-cols-3 gap-1.5">
+                      {(['Automatic', '5s', '10s', '20s', '30s', '60s'] as const).map((buf) => (
                         <button
                           key={buf}
                           type="button"
@@ -4970,7 +5226,7 @@ export function VideoPlayerModal({
                       </span>
                     </div>
                     <div data-tv-row="true" className="grid grid-cols-5 gap-1">
-                      {([-0.5, -0.2, 0, 0.2, 0.5] as const).map((delta) => (
+                      {([-0.5, -0.1, 0, 0.1, 0.5] as const).map((delta) => (
                         <button
                           key={delta}
                           type="button"
@@ -4983,8 +5239,13 @@ export function VideoPlayerModal({
                             playbackOptionsRef.current.subtitleDelaySeconds = next;
                             onUpdatePlayerSettings?.({ subtitleDelaySeconds: next });
                             postEmbedCommand('subtitleDelay', next);
+                            showServerNotice(
+                              next === 0
+                                ? 'Subtitle sync reset (0.0s)'
+                                : `Subtitle sync: ${next > 0 ? '+' : ''}${next.toFixed(1)}s`
+                            );
                           }}
-                          className="py-1.5 rounded-lg bg-[#1F1F1F] hover:bg-[#2a2a2a] text-[10.5px] font-bold text-white cursor-pointer"
+                          className="py-1.5 rounded-lg bg-[#1F1F1F] hover:bg-[#2a2a2a] focus-visible:outline-2 focus-visible:outline-[#f47521] text-[10.5px] font-bold text-white cursor-pointer"
                         >
                           {delta === 0 ? 'Reset' : `${delta > 0 ? '+' : ''}${delta}s`}
                         </button>
@@ -5012,18 +5273,38 @@ export function VideoPlayerModal({
                             const next =
                               delta === 0
                                 ? 0
-                                : Math.max(-2, Math.min(5, Math.round((audioDelay + delta) * 10) / 10));
+                                : Math.max(0, Math.min(5, Math.round((audioDelay + delta) * 10) / 10));
                             setAudioDelay(next);
                             playbackOptionsRef.current.audioDelaySeconds = next;
                             onUpdatePlayerSettings?.({ audioDelaySeconds: next });
                             postEmbedCommand('audioDelay', next);
+                            showServerNotice(
+                              next === 0
+                                ? 'Audio delay reset (0.0s)'
+                                : `Audio delay: +${next.toFixed(1)}s`
+                            );
                           }}
-                          className="py-1.5 rounded-lg bg-[#1F1F1F] hover:bg-[#2a2a2a] text-[10.5px] font-bold text-white cursor-pointer"
+                          className="py-1.5 rounded-lg bg-[#1F1F1F] hover:bg-[#2a2a2a] focus-visible:outline-2 focus-visible:outline-[#f47521] text-[10.5px] font-bold text-white cursor-pointer"
                         >
                           {delta === 0 ? 'Reset' : `${delta > 0 ? '+' : ''}${delta}s`}
                         </button>
                       ))}
                     </div>
+                    {(audioFxStatus !== 'idle' || audioDelay < 0) && (
+                      <p className="text-[10px] leading-tight text-[#AAAAAA]">
+                        {audioFxStatus === 'embed'
+                          ? 'External embed handles its own audio timing & levels.'
+                          : audioFxStatus === 'cors-limited'
+                            ? 'Direct external stream restricts browser audio FX.'
+                            : audioFxStatus === 'error'
+                              ? 'Browser audio FX unavailable for this stream.'
+                              : audioDelay < 0
+                                ? 'Browser audio can delay forward (0s–+5s); use Subtitle Sync for negative offsets.'
+                                : `Audio FX active${normalizeAudio ? ' · Normalized' : ''}${
+                                    audioDelay > 0 ? ` · +${audioDelay.toFixed(1)}s` : ''
+                                  }`}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -5175,14 +5456,21 @@ export function VideoPlayerModal({
           ? 'true'
           : undefined
       }
-      onFocusCapture={() => {
-        if (!controlsVisible) setControlsVisible(true);
+      onFocusCapture={(e) => {
+        const focusEl = e.target as HTMLElement | null;
+        if (!focusEl?.closest('button, input, a, select, [role="slider"], [role="switch"]')) {
+          return;
+        }
+        if (!controlsVisibleRef.current) setControlsVisible(true);
         bumpControlsActivity();
       }}
-      onMouseMove={
+      onPointerMove={
         isLandscapeMode && !isPiP
-          ? () => {
-              if (!controlsVisible) setControlsVisible(true);
+          ? (e) => {
+              if (e.pointerType !== 'mouse') return;
+              if (Date.now() - lastTouchTimeRef.current < 1000) return;
+              if (Math.abs(e.movementX) === 0 && Math.abs(e.movementY) === 0) return;
+              if (!controlsVisibleRef.current) setControlsVisible(true);
               bumpControlsActivity();
             }
           : undefined
@@ -5227,6 +5515,7 @@ export function VideoPlayerModal({
           <div
             id="mainVideo"
             onClick={isPiP || isEmbedStream ? undefined : handleStageTap}
+            onTouchStart={isPiP || isEmbedStream ? undefined : handleStageTouchStart}
             onTouchEnd={isPiP || isEmbedStream ? undefined : handleStageTouchEnd}
             onDoubleClick={isPiP || isEmbedStream ? undefined : handleStageDoubleClick}
             onPointerDown={handleStagePointerDown}
@@ -5343,11 +5632,9 @@ export function VideoPlayerModal({
                   string
                 >)}
                 preload={
-                  bufferSize === 'Small'
-                    ? 'none'
-                    : bufferSize === 'Medium'
-                      ? 'metadata'
-                      : 'auto'
+                  bufferSize === '5s' || bufferSize === '10s'
+                    ? 'metadata'
+                    : 'auto'
                 }
                 autoPlay={false}
                 crossOrigin={isSameOriginMediaUrl(activeStreamUrl) ? 'anonymous' : undefined}
@@ -5474,7 +5761,7 @@ export function VideoPlayerModal({
                 </p>
               </div>
               <div className="absolute left-0 right-0 bottom-0 z-20 h-[2.5px] bg-white/25">
-                <div className="h-full bg-red-600" style={{ width: `${progressPct}%` }} />
+                <div className="h-full bg-[#f47521]" style={{ width: `${progressPct}%` }} />
               </div>
             </>
           ) : (
@@ -5530,11 +5817,13 @@ export function VideoPlayerModal({
                 </div>
               )}
 
-              {/* Paused Details Overlay (when paused >= 15s and showDetailsWhenPaused is enabled) */}
-              {showPausedDetailsOverlay && showDetailsWhenPaused && !isPlaying && (
+              {/* Paused Details Overlay (hidden while controls are open so it never collides with transport bar) */}
+              {showPausedDetailsOverlay && showDetailsWhenPaused && !isPlaying && !arePlayerControlsShown && (
                 <div
                   onClick={() => setShowPausedDetailsOverlay(false)}
-                  className="absolute inset-x-3 bottom-12 z-[33] p-3 rounded-xl bg-black/92 border border-white/10 text-white space-y-1 pointer-events-auto cursor-pointer"
+                  className={`absolute inset-x-3 z-[33] p-3 rounded-xl bg-black/92 border border-white/10 text-white space-y-1 pointer-events-auto cursor-pointer ${
+                    isLandscapeMode ? 'bottom-4 max-w-xl mx-auto' : 'bottom-12'
+                  }`}
                 >
                   <p className="text-[11px] font-bold uppercase tracking-wider text-[#f47521]">
                     {title.title} · Episode {episode.number}
@@ -5610,6 +5899,21 @@ export function VideoPlayerModal({
                     >
                       Retry
                     </button>
+                    {availableServers.some((s) => s.id !== selectedServer) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const alt = availableServers.find((s) => s.id !== selectedServer);
+                          if (!alt) return;
+                          manualServerSelectedRef.current = false;
+                          showServerNotice(`Switching to ${alt.name}...`);
+                          void loadPlaybackServer(alt.id, currentSeconds, true);
+                        }}
+                        className="min-h-[38px] px-4 rounded-full bg-white text-black text-xs font-bold cursor-pointer hover:bg-zinc-200 transition-colors"
+                      >
+                        Try Fastest Server
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setActiveSheet('server')}
@@ -5659,13 +5963,14 @@ export function VideoPlayerModal({
                 <div
                   aria-hidden="true"
                   onClick={handleStageTap}
+                  onTouchStart={handleStageTouchStart}
                   onTouchEnd={handleStageTouchEnd}
                   onDoubleClick={handleStageDoubleClick}
                   className="absolute inset-0 z-[32] cursor-pointer [touch-action:manipulation] [-webkit-tap-highlight-color:transparent]"
                 />
               )}
 
-              {/* Skip Intro White Pill (hides cleanly whenever screen is tapped to hide controls) */}
+              {/* Skip Intro Floating Button (stays cleanly above landscape controls bar) */}
               {showSkipIntro && (
                 <button
                   type="button"
@@ -5674,10 +5979,19 @@ export function VideoPlayerModal({
                     triggerHaptic('light');
                     handleSkipIntro();
                   }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
                   onTouchEnd={(e) => e.stopPropagation()}
-                  className="app-press absolute z-[36] bottom-12 right-3 rounded-full bg-white hover:bg-zinc-100 text-black font-bold text-xs px-3.5 py-1.5 shadow-lg transition-transform cursor-pointer"
+                  className={`app-press absolute z-[39] rounded-full bg-white hover:bg-zinc-100 text-black font-bold text-xs px-3.5 py-1.5 shadow-lg inline-flex items-center gap-1.5 transition-[transform,opacity] duration-100 cursor-pointer ${
+                    isLandscapeMode
+                      ? arePlayerControlsShown
+                        ? 'bottom-[98px] sm:bottom-[108px] right-4'
+                        : 'bottom-4 right-4'
+                      : 'bottom-12 right-3'
+                  }`}
                 >
-                  Skip +{skipButtonLength}
+                  <FastForward className="w-3.5 h-3.5 fill-current" />
+                  <span>Skip Intro · +{skipButtonLength}</span>
                 </button>
               )}
 
@@ -5686,8 +6000,12 @@ export function VideoPlayerModal({
                 <div
                   onClick={(e) => e.stopPropagation()}
                   onTouchEnd={(e) => e.stopPropagation()}
-                  className={`absolute z-[36] bg-[#121212]/96 border border-white/15 rounded-2xl shadow-2xl text-white transition-transform w-[224px] p-2.5 ${
-                    arePlayerControlsShown ? 'bottom-12 right-3' : 'bottom-3 right-3'
+                  className={`absolute z-[39] bg-[#121212]/96 border border-white/15 rounded-2xl shadow-2xl text-white transition-transform w-[224px] p-2.5 ${
+                    arePlayerControlsShown
+                      ? isLandscapeMode
+                        ? 'bottom-[98px] sm:bottom-[108px] right-4'
+                        : 'bottom-12 right-3'
+                      : 'bottom-3 right-3'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-[#AAAAAA]">
@@ -5746,10 +6064,14 @@ export function VideoPlayerModal({
                   <button
                     type="button"
                     onClick={() => {
+                      if (canExitLandscapeToPortrait()) {
+                        void exitLandscapeToPortrait();
+                        return;
+                      }
                       stopAllVideos();
                       onCloseRef.current();
                     }}
-                    aria-label="Back"
+                    aria-label={canExitLandscapeToPortrait() ? 'Exit landscape' : 'Back'}
                     className={`${
                       arePlayerControlsShown ? 'pointer-events-auto' : 'pointer-events-none'
                     } w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-black/65 hover:bg-black/90 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0`}
@@ -5953,13 +6275,19 @@ export function VideoPlayerModal({
                 </div>
               </header>
 
-              {/* CENTER PLAY/SEEK CONTROLS (Mobile Portrait / Direct Touch; Desktop & TV have dedicated bottom transport bar too) */}
-              {!isEmbedStream && !embedError && !isLoadingEpisode && Boolean(activeStreamUrl) && (
+              {/* CENTER PLAY/SEEK CONTROLS (above bottom bar at z-[38], centered safely above landscape controls so all 3 buttons tap cleanly) */}
+              {!isEmbedStream &&
+                !embedError &&
+                !isLoadingEpisode &&
+                Boolean(activeStreamUrl) &&
+                !(isTvMode && isLandscapeMode) && (
                 <div
                   data-tv-row="true"
-                  className={`pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 z-[35] flex items-center justify-center gap-8 transition-opacity duration-200 ${
-                    controlsVisible ? 'opacity-100' : 'opacity-0'
-                  }`}
+                  className={`pointer-events-none absolute inset-x-0 -translate-y-1/2 z-[38] flex items-center justify-center gap-8 sm:gap-10 transition-opacity duration-200 ${
+                    isLandscapeMode && controlsVisible
+                      ? 'top-[40%] sm:top-[44%] md:top-1/2'
+                      : 'top-1/2'
+                  } ${controlsVisible ? 'opacity-100' : 'opacity-0'}`}
                 >
                   <button
                     type="button"
@@ -5968,12 +6296,13 @@ export function VideoPlayerModal({
                       triggerHaptic('light');
                       seekBy(-seekSeconds, 'left');
                     }}
-                    onTouchStart={bumpControlsActivity}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
                     onTouchEnd={(e) => e.stopPropagation()}
                     aria-label={`Skip back ${seekSeconds} seconds`}
                     className={`${
                       controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-                    } app-press relative w-11 h-11 rounded-full bg-black/50 hover:bg-black/75 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer`}
+                    } app-press relative w-12 h-12 rounded-full bg-black/60 hover:bg-black/80 active:scale-95 focus-visible:outline-2 focus-visible:outline-[#f47521] border border-white/15 flex items-center justify-center text-white cursor-pointer [touch-action:manipulation]`}
                   >
                     <RotateCcw className="w-6 h-6" />
                     <span className="absolute text-[9px] font-bold pt-0.5">{seekSeconds}</span>
@@ -5981,19 +6310,19 @@ export function VideoPlayerModal({
 
                   <button
                     type="button"
-                    data-tv-autofocus="true"
+                    data-tv-autofocus={!isLandscapeMode ? 'true' : undefined}
                     onClick={(e) => {
                       e.stopPropagation();
                       triggerHaptic('light');
-                      setIsPlaying((p) => !p);
-                      bumpControlsActivity();
+                      togglePlayPause();
                     }}
-                    onTouchStart={bumpControlsActivity}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
                     onTouchEnd={(e) => e.stopPropagation()}
                     aria-label={isPlaying ? 'Pause' : 'Play'}
                     className={`${
                       controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-                    } app-press w-14 h-14 rounded-full bg-black/60 hover:bg-black/85 focus-visible:outline-2 focus-visible:outline-[#f47521] border border-white/20 flex items-center justify-center text-white transition-transform cursor-pointer`}
+                    } app-press w-14 h-14 rounded-full bg-black/70 hover:bg-black/90 active:scale-95 focus-visible:outline-2 focus-visible:outline-[#f47521] border border-white/25 flex items-center justify-center text-white transition-transform cursor-pointer [touch-action:manipulation]`}
                   >
                     {isPlaying ? (
                       <Pause className="w-7 h-7 fill-current" />
@@ -6009,12 +6338,13 @@ export function VideoPlayerModal({
                       triggerHaptic('light');
                       seekBy(seekSeconds, 'right');
                     }}
-                    onTouchStart={bumpControlsActivity}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
                     onTouchEnd={(e) => e.stopPropagation()}
                     aria-label={`Skip forward ${seekSeconds} seconds`}
                     className={`${
                       controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-                    } app-press relative w-11 h-11 rounded-full bg-black/50 hover:bg-black/75 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer`}
+                    } app-press relative w-12 h-12 rounded-full bg-black/60 hover:bg-black/80 active:scale-95 focus-visible:outline-2 focus-visible:outline-[#f47521] border border-white/15 flex items-center justify-center text-white cursor-pointer [touch-action:manipulation]`}
                   >
                     <RotateCw className="w-6 h-6" />
                     <span className="absolute text-[9px] font-bold pt-0.5">{seekSeconds}</span>
@@ -6022,32 +6352,36 @@ export function VideoPlayerModal({
                 </div>
               )}
 
-              {/* UNIFIED APP BOTTOM CONTROL BAR: dedicated widescreen Desktop/TV transport bar vs compact mobile bar */}
+              {/* UNIFIED APP BOTTOM CONTROL BAR: outer gradient is pointer-events-none so top fade never steals taps from middle buttons */}
               {!isGenericEmbed && !embedError && (availableServers.length > 0 || Boolean(activeStreamUrl)) && (
               <div
-                onClick={(e) => {
-                  if (!arePlayerControlsShown) return;
-                  e.stopPropagation();
-                  bumpControlsActivity();
-                }}
-                onTouchStart={arePlayerControlsShown ? bumpControlsActivity : undefined}
-                onTouchEnd={(e) => {
-                  if (arePlayerControlsShown) e.stopPropagation();
-                }}
-                className={`absolute left-0 right-0 bottom-0 z-[35] transition-opacity duration-200 ${
+                className={`pointer-events-none absolute left-0 right-0 bottom-0 z-[35] transition-opacity duration-200 ${
                   isLandscapeMode || isEmbedStream
-                    ? 'bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-6 '
+                    ? 'bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-3 sm:pt-5 '
                     : ''
                 }${
                   arePlayerControlsShown
-                    ? 'pointer-events-auto opacity-100'
+                    ? 'opacity-100'
                     : isLandscapeMode || isControlledEmbed
-                      ? 'pointer-events-none opacity-0'
-                      : 'pointer-events-none opacity-100'
+                      ? 'opacity-0'
+                      : 'opacity-100'
                 }`}
               >
                 {isLandscapeMode ? (
-                  <div className="px-3.5 sm:px-5 pb-2.5 sm:pb-3.5 space-y-2">
+                  <div
+                    onClick={(e) => {
+                      if (!arePlayerControlsShown) return;
+                      e.stopPropagation();
+                      bumpControlsActivity();
+                    }}
+                    onTouchStart={arePlayerControlsShown ? bumpControlsActivity : undefined}
+                    onTouchEnd={(e) => {
+                      if (arePlayerControlsShown) e.stopPropagation();
+                    }}
+                    className={`px-3 sm:px-6 pb-2 sm:pb-3.5 space-y-1.5 sm:space-y-2 ${
+                      arePlayerControlsShown ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                  >
                     {/* DESKTOP & TV INTERACTIVE SEEK BAR */}
                     <div
                       data-tv-row="true"
@@ -6055,7 +6389,7 @@ export function VideoPlayerModal({
                     >
                       {scrubSeconds !== null && (
                         <div
-                          className="pointer-events-none absolute -top-7 px-2 py-0.5 rounded-md bg-black/90 border border-white/15 font-mono text-[11px] font-bold text-white tabular-nums -translate-x-1/2"
+                          className="pointer-events-none absolute -top-8 px-2.5 py-0.5 rounded-md bg-black/95 border border-[#f47521]/50 font-mono text-[11px] font-bold text-white tabular-nums -translate-x-1/2 shadow-lg"
                           style={{
                             left: `${Math.min(96, Math.max(4, (scrubSeconds / Math.max(1, totalSeconds)) * 100))}%`,
                           }}
@@ -6063,7 +6397,7 @@ export function VideoPlayerModal({
                           {formatClock(scrubSeconds)}
                         </div>
                       )}
-                      <div className="relative w-full h-1.5 group-hover/seek:h-2 rounded-full bg-white/25 overflow-visible transition-all">
+                      <div className="relative w-full h-1.5 group-hover/seek:h-2 group-focus-within/seek:h-2.5 group-focus-within/seek:ring-2 group-focus-within/seek:ring-[#f47521]/80 rounded-full bg-white/25 overflow-visible transition-[height] duration-100">
                         <div
                           ref={bufferedFillRef}
                           className="absolute inset-y-0 left-0 rounded-full bg-white/40 pointer-events-none"
@@ -6075,7 +6409,7 @@ export function VideoPlayerModal({
                           style={{ width: `${progressPct}%` }}
                         >
                           {arePlayerControlsShown && (
-                            <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white ring-2 ring-[#f47521] shadow" />
+                            <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-3.5 h-3.5 group-focus-within/seek:w-4 group-focus-within/seek:h-4 rounded-full bg-white ring-2 ring-[#f47521] shadow transition-transform duration-100" />
                           )}
                         </div>
                       </div>
@@ -6083,6 +6417,7 @@ export function VideoPlayerModal({
                         type="range"
                         min={0}
                         max={Math.floor(totalSeconds)}
+                        step={5}
                         value={Math.floor(displayedSeconds)}
                         disabled={!arePlayerControlsShown}
                         onChange={(e) => {
@@ -6097,6 +6432,16 @@ export function VideoPlayerModal({
                             seekToSeconds(nextVal);
                             setScrubSeconds(null);
                           }, 120);
+                        }}
+                        onBlur={() => {
+                          if (scrubCommitTimerRef.current) {
+                            window.clearTimeout(scrubCommitTimerRef.current);
+                            scrubCommitTimerRef.current = null;
+                          }
+                          if (scrubSeconds !== null) {
+                            seekToSeconds(scrubSeconds);
+                            setScrubSeconds(null);
+                          }
                         }}
                         onPointerUp={() => {
                           if (scrubCommitTimerRef.current) {
@@ -6125,22 +6470,20 @@ export function VideoPlayerModal({
                       />
                     </div>
 
-                    {/* DESKTOP & TV TRANSPORT & QUICK-SETTING ROW */}
+                    {/* COMPACT SINGLE-ROW TRANSPORT & QUICK SETTINGS (scrolls horizontally on narrow phones so it never wraps over middle buttons) */}
                     <div
                       data-tv-row="true"
-                      className="flex flex-wrap items-center justify-between gap-2"
+                      className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar"
                     >
-                      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => {
-                            const nextPlay = !isPlaying;
-                            setIsPlaying(nextPlay);
-                            if (isEmbedStream) postEmbedCommand(nextPlay ? 'play' : 'pause');
-                            bumpControlsActivity();
-                          }}
+                          data-tv-autofocus="true"
+                          onClick={togglePlayPause}
                           aria-label={isPlaying ? 'Pause' : 'Play'}
-                          className="h-9 w-9 rounded-full bg-white text-black hover:bg-zinc-200 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center cursor-pointer shrink-0"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white text-black hover:bg-zinc-200 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center cursor-pointer shrink-0`}
                         >
                           {isPlaying ? (
                             <Pause className="w-4 h-4 fill-current" />
@@ -6152,7 +6495,9 @@ export function VideoPlayerModal({
                           type="button"
                           onClick={() => seekBy(-seekSeconds, 'left')}
                           aria-label={`Rewind ${seekSeconds}s`}
-                          className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center text-white cursor-pointer shrink-0`}
                         >
                           <RotateCcw className="w-4 h-4" />
                         </button>
@@ -6160,7 +6505,9 @@ export function VideoPlayerModal({
                           type="button"
                           onClick={() => seekBy(seekSeconds, 'right')}
                           aria-label={`Forward ${seekSeconds}s`}
-                          className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center text-white cursor-pointer shrink-0`}
                         >
                           <RotateCw className="w-4 h-4" />
                         </button>
@@ -6173,7 +6520,9 @@ export function VideoPlayerModal({
                             onSelectEpisode(prevEpisode);
                           }}
                           aria-label="Previous episode"
-                          className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center text-white cursor-pointer shrink-0`}
                         >
                           <SkipBack className="w-4 h-4" />
                         </button>
@@ -6186,13 +6535,15 @@ export function VideoPlayerModal({
                             onSelectEpisode(nextEpisode);
                           }}
                           aria-label="Next episode"
-                          className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center text-white cursor-pointer shrink-0`}
                         >
                           <SkipForward className="w-4 h-4" />
                         </button>
 
                         {!isEmbedStream && activePlatform !== 'ios' && (
-                          <div className="hidden sm:flex items-center gap-1.5 pl-1 pr-2 h-9 rounded-full bg-white/10">
+                          <div className="hidden sm:flex items-center gap-1.5 pl-1 pr-2 h-8 sm:h-9 rounded-full bg-white/10">
                             <button
                               type="button"
                               onClick={() => {
@@ -6240,23 +6591,41 @@ export function VideoPlayerModal({
                           </div>
                         )}
 
-                        <span className="font-mono text-xs font-semibold tabular-nums text-white pl-1 shrink-0">
+                        <span className="font-mono text-[11px] sm:text-xs font-semibold tabular-nums text-white pl-1 shrink-0 whitespace-nowrap">
                           {formatClock(displayedSeconds)}{' '}
                           <span className="text-white/65">/ {formatClock(totalSeconds)}</span>
                         </span>
                         {showClockAndFinishTime && !isEmbedStream && (
-                          <span className="hidden lg:inline-flex items-center gap-1 text-[11px] font-mono text-zinc-300 tabular-nums shrink-0">
+                          <span className="hidden lg:inline-flex items-center gap-1 text-[11px] font-mono text-zinc-300 tabular-nums shrink-0 whitespace-nowrap">
                             <Clock className="w-3 h-3 text-[#f47521]" />
                             <span>Ends {finishTimeText}</span>
                           </span>
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-0 max-w-full">
+                      <div className="flex items-center justify-end gap-1.5 shrink-0">
+                        {skipButtonEnabled && Boolean(activeStreamUrl) && !isLoadingEpisode && !embedError && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light');
+                              handleSkipIntro();
+                            }}
+                            aria-label={`Skip intro +${skipButtonLength}`}
+                            className={`${
+                              isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                            } rounded-full bg-white text-black hover:bg-zinc-200 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0`}
+                          >
+                            <FastForward className="w-3.5 h-3.5 fill-current" />
+                            <span>Skip Intro</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setActiveSheet('episodes')}
-                          className="h-9 px-3 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                          className={`${
+                            isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0`}
                         >
                           <List className="w-3.5 h-3.5" />
                           <span>Episodes</span>
@@ -6272,7 +6641,9 @@ export function VideoPlayerModal({
                             showServerNotice(next ? `Subtitles ON (${subtitleLanguage})` : 'Subtitles OFF');
                             bumpControlsActivity();
                           }}
-                          className={`h-9 px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521] ${
+                          className={`${
+                            isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                          } rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform ${
                             subtitlesOn
                               ? 'bg-white text-black font-bold'
                               : 'bg-white/10 hover:bg-white/20 text-white'
@@ -6284,7 +6655,9 @@ export function VideoPlayerModal({
                         <button
                           type="button"
                           onClick={() => setActiveSheet('audio')}
-                          className="h-9 px-3 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                          className={`${
+                            isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0`}
                         >
                           <Volume2 className="w-3.5 h-3.5 text-[#f47521]" />
                           <span>{formatShortAudioBadge(audioTrack)}</span>
@@ -6292,7 +6665,9 @@ export function VideoPlayerModal({
                         <button
                           type="button"
                           onClick={() => setActiveSheet('server')}
-                          className="h-9 px-3 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                          className={`${
+                            isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0`}
                         >
                           <Server className="w-3.5 h-3.5 text-[#f47521]" />
                           <span className="max-w-[100px] truncate">{activeServerConfig?.name || 'Server'}</span>
@@ -6300,16 +6675,18 @@ export function VideoPlayerModal({
                         <button
                           type="button"
                           onClick={() => setActiveSheet('settings')}
-                          className="h-9 px-3 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                          className={`${
+                            isTvMode ? 'h-10 px-3.5' : 'h-8 px-2.5 sm:h-9 sm:px-3'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform text-xs font-bold text-white cursor-pointer whitespace-nowrap shrink-0`}
                         >
                           {quality} · {playbackSpeed}x
                         </button>
-                        {miniPlayerEnabled && (
+                        {miniPlayerEnabled && !isTvMode && (
                           <button
                             type="button"
                             onClick={togglePiP}
                             aria-label="Picture in Picture"
-                            className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer"
+                            className="h-8 w-8 sm:h-9 sm:w-9 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer shrink-0"
                           >
                             <PictureInPicture2 className="w-4 h-4" />
                           </button>
@@ -6318,7 +6695,9 @@ export function VideoPlayerModal({
                           type="button"
                           onClick={toggleFullscreen}
                           aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                          className="h-9 w-9 rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] flex items-center justify-center text-white cursor-pointer"
+                          className={`${
+                            isTvMode ? 'h-10 w-10' : 'h-8 w-8 sm:h-9 sm:w-9'
+                          } rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-[#f47521] focus-visible:ring-2 focus-visible:ring-[#f47521]/60 focus-visible:scale-105 transition-transform flex items-center justify-center text-white cursor-pointer shrink-0`}
                         >
                           {isFullscreen ? (
                             <Minimize2 className="w-4 h-4" />
@@ -6329,14 +6708,25 @@ export function VideoPlayerModal({
                       </div>
                     </div>
 
-                    <p className="hidden md:block text-[10.5px] font-medium text-zinc-400 tracking-wide">
+                    <p className="hidden [@media(hover:hover)_and_(pointer:fine)_and_(min-height:520px)]:block text-[10.5px] font-medium text-zinc-400 tracking-wide">
                       {isTvMode
                         ? 'OK Play/Pause · ◀/▶ Seek · ▲/▼ Move Focus · Menu Settings · Back Close'
                         : 'Space/K Play · ←/→ Seek · ↑/↓ Volume · [ / ] Prev/Next EP · C Subtitles · D Audio · M Mute · F Fullscreen'}
                     </p>
                   </div>
                 ) : (
-                  <>
+                  <div
+                    onClick={(e) => {
+                      if (!arePlayerControlsShown) return;
+                      e.stopPropagation();
+                      bumpControlsActivity();
+                    }}
+                    onTouchStart={arePlayerControlsShown ? bumpControlsActivity : undefined}
+                    onTouchEnd={(e) => {
+                      if (arePlayerControlsShown) e.stopPropagation();
+                    }}
+                    className={arePlayerControlsShown ? 'pointer-events-auto' : 'pointer-events-none'}
+                  >
                 <div
                   className={`px-3 pb-1.5 flex items-center justify-between gap-2 transition-opacity duration-200 ${
                     arePlayerControlsShown
@@ -6418,11 +6808,11 @@ export function VideoPlayerModal({
                     />
                     <div
                       ref={progressFillRef}
-                      className="relative h-full bg-red-600"
+                      className="relative h-full bg-[#f47521]"
                       style={{ width: `${progressPct}%` }}
                     >
                       {arePlayerControlsShown && (
-                        <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-red-600 shadow" />
+                        <span className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-[#f47521] shadow" />
                       )}
                     </div>
                   </div>
@@ -6471,7 +6861,7 @@ export function VideoPlayerModal({
                     }`}
                   />
                 </div>
-                  </>
+                  </div>
                 )}
               </div>
               )}
@@ -6967,7 +7357,7 @@ export function VideoPlayerModal({
                         </h3>
                         <p className="text-[12px] text-[#AAAAAA] mt-1">
                           {rel.relationLabel ? `${rel.relationLabel} · ` : ''}
-                          {rel.rating} ★ · {rel.year}
+                          {rel.rating} ★{rel.year > 0 ? ` · ${rel.year}` : ''}
                         </p>
                       </div>
                     </div>
@@ -6996,7 +7386,7 @@ export function VideoPlayerModal({
                   {title.title} · EP {episode.number}
                 </p>
                 <p className="text-[11px] text-zinc-400 truncate">
-                  Google AI · Spoiler-Free Companion
+                  BURG · Spoiler-Free Companion
                 </p>
               </div>
               <button

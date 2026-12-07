@@ -1,17 +1,61 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Film } from 'lucide-react';
 import { isTvOrLowSpecDevice } from '@/src/utils/tvNavigation';
 
 const loadedImageUrlCache = new Set<string>();
 const failedImageUrlCache = new Set<string>();
 const inFlightImagePreloads = new Map<string, Promise<void>>();
+// Keep decoded HTMLImageElement instances pinned in memory so scrolling away and returning
+// never evicts decoded poster bitmaps from the browser image cache.
+const MAX_RETAINED_IMAGES = 360;
+const retainedImageCache = new Map<string, HTMLImageElement>();
+
+const LEGACY_FAKE_POSTER_RE =
+  /(?:hero_shinobi_eclipse|poster_pirate_voyage|poster_blade_lantern|poster_titan_wall|poster_cursed_shrine|poster_striker_stadium)/i;
+
+function sanitizePosterUrl(raw?: string | null): string {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  if (!clean || LEGACY_FAKE_POSTER_RE.test(clean)) return '';
+  return clean;
+}
+
+function retainDecodedImage(url: string, img?: HTMLImageElement): void {
+  if (!url || typeof window === 'undefined') return;
+  loadedImageUrlCache.add(url);
+  failedImageUrlCache.delete(url);
+
+  if (retainedImageCache.has(url)) {
+    const existing = retainedImageCache.get(url)!;
+    retainedImageCache.delete(url);
+    retainedImageCache.set(url, existing);
+    return;
+  }
+
+  let target = img;
+  if (!target) {
+    target = new Image();
+    target.referrerPolicy = 'no-referrer';
+    target.decoding = 'async';
+    target.src = url;
+  }
+
+  if (retainedImageCache.size >= MAX_RETAINED_IMAGES) {
+    const oldestKey = retainedImageCache.keys().next().value;
+    if (oldestKey) retainedImageCache.delete(oldestKey);
+  }
+  retainedImageCache.set(url, target);
+  if (typeof target.decode === 'function') {
+    target.decode().catch(() => {});
+  }
+}
 
 export function preloadAniListImage(url?: string | null): Promise<void> {
-  if (!url || typeof window === 'undefined') return Promise.resolve();
-  if (loadedImageUrlCache.has(url) || failedImageUrlCache.has(url)) {
+  const safeUrl = sanitizePosterUrl(url);
+  if (!safeUrl || typeof window === 'undefined') return Promise.resolve();
+  if (loadedImageUrlCache.has(safeUrl) || failedImageUrlCache.has(safeUrl)) {
     return Promise.resolve();
   }
-  const existing = inFlightImagePreloads.get(url);
+  const existing = inFlightImagePreloads.get(safeUrl);
   if (existing) return existing;
 
   const promise = new Promise<void>((resolve) => {
@@ -19,32 +63,32 @@ export function preloadAniListImage(url?: string | null): Promise<void> {
     img.referrerPolicy = 'no-referrer';
     img.decoding = 'async';
     img.onload = () => {
-      loadedImageUrlCache.add(url);
-      inFlightImagePreloads.delete(url);
+      retainDecodedImage(safeUrl, img);
+      inFlightImagePreloads.delete(safeUrl);
       resolve();
     };
     img.onerror = () => {
-      failedImageUrlCache.add(url);
-      inFlightImagePreloads.delete(url);
+      inFlightImagePreloads.delete(safeUrl);
       resolve();
     };
-    img.src = url;
+    img.src = safeUrl;
   });
 
-  inFlightImagePreloads.set(url, promise);
+  inFlightImagePreloads.set(safeUrl, promise);
   return promise;
 }
 
 export function preloadAniListImages(
   urls: (string | null | undefined)[],
-  limit = 40
+  limit = 48
 ): void {
   if (typeof window === 'undefined') return;
-  const effectiveLimit = isTvOrLowSpecDevice() ? Math.min(limit, 6) : limit;
+  const effectiveLimit = isTvOrLowSpecDevice() ? Math.min(limit, 10) : limit;
   let queued = 0;
-  for (const url of urls) {
-    if (!url || loadedImageUrlCache.has(url) || failedImageUrlCache.has(url)) continue;
-    void preloadAniListImage(url);
+  for (const rawUrl of urls) {
+    const safeUrl = sanitizePosterUrl(rawUrl);
+    if (!safeUrl || loadedImageUrlCache.has(safeUrl) || failedImageUrlCache.has(safeUrl)) continue;
+    void preloadAniListImage(safeUrl);
     queued += 1;
     if (queued >= effectiveLimit) break;
   }
@@ -56,6 +100,7 @@ interface MediaImageProps {
   className?: string;
   fallbackTitle?: string;
   priority?: boolean;
+  eager?: boolean;
 }
 
 export const MediaImage = memo(function MediaImage({
@@ -64,14 +109,46 @@ export const MediaImage = memo(function MediaImage({
   className = '',
   fallbackTitle,
   priority = false,
+  eager = false,
 }: MediaImageProps) {
-  const [hasError, setHasError] = useState(() => Boolean(src && failedImageUrlCache.has(src)));
+  const safeSrc = sanitizePosterUrl(src);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const [hasError, setHasError] = useState(() => Boolean(safeSrc && failedImageUrlCache.has(safeSrc)));
+  const [isLoaded, setIsLoaded] = useState(() =>
+    Boolean(safeSrc && (loadedImageUrlCache.has(safeSrc) || retainedImageCache.has(safeSrc)))
+  );
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
-    setHasError(Boolean(src && failedImageUrlCache.has(src)));
-  }, [src]);
+    setHasError(Boolean(safeSrc && failedImageUrlCache.has(safeSrc)));
+    setIsLoaded(
+      Boolean(safeSrc && (loadedImageUrlCache.has(safeSrc) || retainedImageCache.has(safeSrc)))
+    );
+  }, [safeSrc]);
 
-  if (hasError || !src) {
+  useLayoutEffect(() => {
+    const el = imgRef.current;
+    if (!safeSrc || !el) return;
+    if (el.complete && el.naturalWidth > 0) {
+      retainDecodedImage(safeSrc, el);
+      setIsLoaded(true);
+      setHasError(false);
+    }
+  }, [safeSrc]);
+
+  useEffect(() => {
+    if (!safeSrc || !hasError || typeof window === 'undefined') return;
+    const handleOnline = () => {
+      failedImageUrlCache.delete(safeSrc);
+      setHasError(false);
+      setIsLoaded(false);
+      setRetryNonce((n) => n + 1);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [safeSrc, hasError]);
+
+  if (hasError || !safeSrc) {
     return (
       <div
         role="img"
@@ -88,25 +165,35 @@ export const MediaImage = memo(function MediaImage({
     );
   }
 
-  const isCached = loadedImageUrlCache.has(src);
   const lowSpec = isTvOrLowSpecDevice();
+  const effectiveSrc =
+    retryNonce > 0 ? `${safeSrc}${safeSrc.includes('?') ? '&' : '?'}_r=${retryNonce}` : safeSrc;
+  const alreadyCached = isLoaded || loadedImageUrlCache.has(safeSrc) || retainedImageCache.has(safeSrc);
 
   return (
     <img
-      src={src}
+      ref={imgRef}
+      src={effectiveSrc}
       alt={alt}
       referrerPolicy="no-referrer"
-      decoding="async"
-      loading={priority || isCached ? 'eager' : 'lazy'}
+      decoding={alreadyCached ? 'sync' : 'async'}
+      loading={priority || eager || alreadyCached ? 'eager' : 'lazy'}
       fetchPriority={priority ? 'high' : lowSpec ? 'low' : 'auto'}
       onLoad={() => {
-        loadedImageUrlCache.add(src);
+        retainDecodedImage(safeSrc, imgRef.current ?? undefined);
+        setIsLoaded(true);
       }}
       onError={() => {
-        failedImageUrlCache.add(src);
+        if (navigator.onLine !== false && retryNonce === 0) {
+          window.setTimeout(() => {
+            setRetryNonce(1);
+          }, 1200);
+          return;
+        }
+        failedImageUrlCache.add(safeSrc);
         setHasError(true);
       }}
-      className={className}
+      className={`${className} ${alreadyCached ? '' : 'bg-[#141519]'}`}
     />
   );
 });

@@ -21,9 +21,11 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'manifest.json',
+          'push-sw.js',
         ],
         manifest: false,
         workbox: {
+          importScripts: ['/push-sw.js'],
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
@@ -51,6 +53,21 @@ export default defineConfig(() => {
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern:
+                /^https:\/\/(?:s4\.anilist\.co|cdn\.myanimelist\.net|media\.kitsu\.(?:app|io)|artworks\.thetvdb\.com)\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'anime-posters-cache',
+                expiration: {
+                  maxEntries: 800,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

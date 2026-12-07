@@ -114,35 +114,35 @@ export function applyBurgThemeColor(hexInput?: string): string {
   const opacityRules = OPACITY_STEPS.map((pct) => {
     const alpha = (pct / 100).toFixed(2);
     return `
-      .bg-\\[\\#f47521\\]\\/${pct} { background-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
-      .hover\\:bg-\\[\\#f47521\\]\\/${pct}:hover { background-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
-      .border-\\[\\#f47521\\]\\/${pct} { border-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
-      .hover\\:border-\\[\\#f47521\\]\\/${pct}:hover { border-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
-      .text-\\[\\#f47521\\]\\/${pct} { color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
-      .shadow-\\[\\#f47521\\]\\/${pct} { --tw-shadow-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .bg-\\[\\#f47521\\]\\/${pct}, .bg-\\[\\#F47521\\]\\/${pct} { background-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .hover\\:bg-\\[\\#f47521\\]\\/${pct}:hover, .hover\\:bg-\\[\\#F47521\\]\\/${pct}:hover { background-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .border-\\[\\#f47521\\]\\/${pct}, .border-\\[\\#F47521\\]\\/${pct} { border-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .hover\\:border-\\[\\#f47521\\]\\/${pct}:hover, .hover\\:border-\\[\\#F47521\\]\\/${pct}:hover { border-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .text-\\[\\#f47521\\]\\/${pct}, .text-\\[\\#F47521\\]\\/${pct} { color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
+      .shadow-\\[\\#f47521\\]\\/${pct}, .shadow-\\[\\#F47521\\]\\/${pct} { --tw-shadow-color: rgba(${r}, ${g}, ${b}, ${alpha}) !important; }
     `;
   }).join('\n');
 
   styleEl.textContent = `
-    .text-\\[\\#f47521\\] { color: ${accent} !important; }
-    .hover\\:text-\\[\\#f47521\\]:hover { color: ${accent} !important; }
-    .hover\\:text-\\[\\#ff8638\\]:hover { color: ${hover} !important; }
-    .text-\\[\\#ff8638\\] { color: ${hover} !important; }
-    .bg-\\[\\#f47521\\] { background-color: ${accent} !important; }
-    .hover\\:bg-\\[\\#f47521\\]:hover { background-color: ${accent} !important; }
-    .hover\\:bg-\\[\\#ff8638\\]:hover { background-color: ${hover} !important; }
-    .border-\\[\\#f47521\\] { border-color: ${accent} !important; }
-    .border-t-\\[\\#f47521\\] { border-top-color: ${accent} !important; }
-    .hover\\:border-\\[\\#f47521\\]:hover { border-color: ${accent} !important; }
-    .focus\\:border-\\[\\#f47521\\]:focus { border-color: ${accent} !important; }
-    .focus-within\\:border-\\[\\#f47521\\]:focus-within { border-color: ${accent} !important; }
-    .focus-visible\\:outline-\\[\\#f47521\\]:focus-visible { outline-color: ${accent} !important; }
-    .ring-\\[\\#f47521\\] { --tw-ring-color: ${accent} !important; }
-    .accent-\\[\\#f47521\\] { accent-color: ${accent} !important; }
-    .fill-\\[\\#f47521\\] { fill: ${accent} !important; }
-    .shadow-\\[\\#f47521\\]\\/20 { --tw-shadow-color: rgba(${r}, ${g}, ${b}, 0.20) !important; }
-    .bg-\\[\\#f47521\\].text-black { color: ${fg} !important; }
-    .bg-\\[\\#f47521\\].text-white { color: ${fg} !important; }
+    .text-\\[\\#f47521\\], .text-\\[\\#F47521\\] { color: ${accent} !important; }
+    .hover\\:text-\\[\\#f47521\\]:hover, .hover\\:text-\\[\\#F47521\\]:hover { color: ${accent} !important; }
+    .hover\\:text-\\[\\#ff8638\\]:hover, .hover\\:text-\\[\\#FF8638\\]:hover { color: ${hover} !important; }
+    .text-\\[\\#ff8638\\], .text-\\[\\#FF8638\\] { color: ${hover} !important; }
+    .bg-\\[\\#f47521\\], .bg-\\[\\#F47521\\] { background-color: ${accent} !important; }
+    .hover\\:bg-\\[\\#f47521\\]:hover, .hover\\:bg-\\[\\#F47521\\]:hover { background-color: ${accent} !important; }
+    .hover\\:bg-\\[\\#ff8638\\]:hover, .hover\\:bg-\\[\\#FF8638\\]:hover { background-color: ${hover} !important; }
+    .border-\\[\\#f47521\\], .border-\\[\\#F47521\\] { border-color: ${accent} !important; }
+    .border-t-\\[\\#f47521\\], .border-t-\\[\\#F47521\\] { border-top-color: ${accent} !important; }
+    .hover\\:border-\\[\\#f47521\\]:hover, .hover\\:border-\\[\\#F47521\\]:hover { border-color: ${accent} !important; }
+    .focus\\:border-\\[\\#f47521\\]:focus, .focus\\:border-\\[\\#F47521\\]:focus { border-color: ${accent} !important; }
+    .focus-within\\:border-\\[\\#f47521\\]:focus-within, .focus-within\\:border-\\[\\#F47521\\]:focus-within { border-color: ${accent} !important; }
+    .focus-visible\\:outline-\\[\\#f47521\\]:focus-visible, .focus-visible\\:outline-\\[\\#F47521\\]:focus-visible { outline-color: ${accent} !important; }
+    .ring-\\[\\#f47521\\], .ring-\\[\\#F47521\\] { --tw-ring-color: ${accent} !important; }
+    .accent-\\[\\#f47521\\], .accent-\\[\\#F47521\\] { accent-color: ${accent} !important; }
+    .fill-\\[\\#f47521\\], .fill-\\[\\#F47521\\] { fill: ${accent} !important; }
+    .shadow-\\[\\#f47521\\]\\/20, .shadow-\\[\\#F47521\\]\\/20 { --tw-shadow-color: rgba(${r}, ${g}, ${b}, 0.20) !important; }
+    .bg-\\[\\#f47521\\].text-black, .bg-\\[\\#F47521\\].text-black { color: ${fg} !important; }
+    .bg-\\[\\#f47521\\].text-white, .bg-\\[\\#F47521\\].text-white { color: ${fg} !important; }
     ${opacityRules}
   `;
 

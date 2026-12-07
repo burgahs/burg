@@ -676,7 +676,7 @@ export function MyListView({
                 No saved titles yet
               </h3>
               <p className="text-xs sm:text-sm text-zinc-400 mt-1.5 leading-relaxed">
-                Tap My List on any series, movie, or show to keep it bookmarked here.
+                Tap My List on any series or movie to keep it bookmarked here.
               </p>
               <button
                 type="button"

@@ -93,7 +93,7 @@ async function fetchAniembedSeMeta(
 
   const task = (async (): Promise<AniembedSePageMeta | null> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
       const pageUrl = `${ANIEMBED_SE_ORIGIN}/e/${encodeURIComponent(cleanId)}/${epNum}?lang=${audioMode}`;
       const res = await fetch(pageUrl, {
@@ -182,7 +182,7 @@ async function fetchPpProviderSources(
   episodeNumber: number,
   audioMode: 'sub' | 'dub',
   providerId: string,
-  timeoutMs = 5500
+  timeoutMs = 3500
 ): Promise<{
   providerId: string;
   streamUrl: string;
@@ -364,14 +364,47 @@ export async function resolveAniembedSeStream(params: {
     const remainingBatch = ordered.slice(3);
 
     const probeBatch = async (ids: string[]) => {
-      const settled = await Promise.all(
-        ids.map((pid) => fetchPpProviderSources(meta.showId, epNum, effectiveMode, pid, 5500))
-      );
-      const valid = settled.filter((item): item is NonNullable<typeof item> => Boolean(item));
-      if (valid.length === 0) return null;
-      // Prefer candidate that carries its own subtitles, otherwise follow preferred provider rank
-      const withSubs = valid.find((v) => v.subtitles.length > 0);
-      return withSubs || valid[0];
+      if (ids.length === 0) return null;
+      return new Promise<Awaited<ReturnType<typeof fetchPpProviderSources>>>((resolve) => {
+        let settledCount = 0;
+        let finished = false;
+        let firstValid: NonNullable<Awaited<ReturnType<typeof fetchPpProviderSources>>> | null = null;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (choice: Awaited<ReturnType<typeof fetchPpProviderSources>>) => {
+          if (finished) return;
+          finished = true;
+          if (graceTimer) clearTimeout(graceTimer);
+          resolve(choice);
+        };
+
+        ids.forEach((pid) => {
+          void fetchPpProviderSources(meta.showId, epNum, effectiveMode, pid, 3500)
+            .then((res) => {
+              if (finished) return;
+              settledCount += 1;
+              if (res) {
+                if (res.subtitles.length > 0) {
+                  finish(res);
+                  return;
+                }
+                if (!firstValid) {
+                  firstValid = res;
+                  graceTimer = setTimeout(() => finish(firstValid), 180);
+                }
+              }
+              if (settledCount >= ids.length) {
+                finish(firstValid);
+              }
+            })
+            .catch(() => {
+              settledCount += 1;
+              if (!finished && settledCount >= ids.length) {
+                finish(firstValid);
+              }
+            });
+        });
+      });
     };
 
     const picked =

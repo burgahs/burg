@@ -129,6 +129,7 @@ export function resolveAniListGenreOrTag(genre?: string): {
 
 const MEDIA_FIELDS = `
   id
+  idMal
   title {
     romaji
     english
@@ -174,9 +175,6 @@ function cleanDescription(raw?: string | null): string {
 
 function mapFormatToCategory(format?: string | null): ContentCategory {
   if (format === 'MOVIE') return 'Movie';
-  if (format === 'TV_SHORT' || format === 'SPECIAL' || format === 'OVA') {
-    return 'Tv Show';
-  }
   return 'Series';
 }
 
@@ -257,11 +255,12 @@ export function mapAniListMedia(
   overrideCategory?: ContentCategory
 ): MediaTitle {
   const category = overrideCategory ?? mapFormatToCategory(raw.format);
+  const coverLarge = raw.coverImage?.large || raw.coverImage?.extraLarge || '';
   const coverExtraLarge = raw.coverImage?.extraLarge || raw.coverImage?.large || '';
-  const poster = coverExtraLarge;
+  const poster = coverLarge;
   const backdrop = raw.bannerImage || coverExtraLarge;
   const rating = raw.averageScore ? (raw.averageScore / 10).toFixed(1) : 'N/A';
-  const year = raw.startDate?.year || new Date().getFullYear();
+  const year = raw.startDate?.year && raw.startDate.year > 1900 ? raw.startDate.year : 0;
   const episodes = buildEpisodes(raw, category);
   const realEpisodes = resolveEpisodeCount(raw, category);
 
@@ -312,11 +311,39 @@ export class AniListAuthError extends Error {
   }
 }
 
+async function fetchSyncJson<T>(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = 5500
+): Promise<T | null> {
+  if (signal?.aborted) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !contentType.includes('json')) return null;
+    return (await res.json()) as T;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 async function runAniListQuery<T>(
   query: string,
   variables: Record<string, unknown> = {},
   signal?: AbortSignal,
-  accessToken?: string
+  accessToken?: string,
+  timeoutMs = 6500
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -326,12 +353,23 @@ async function runAniListQuery<T>(
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
-  const response = await fetch(ANILIST_ENDPOINT, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ query, variables }),
-    signal,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  let response: Response;
+  try {
+    response = await fetch(ANILIST_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ query, variables }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 
   if (!response.ok) {
     if (accessToken && (response.status === 400 || response.status === 401 || response.status === 403)) {
@@ -368,12 +406,44 @@ export interface AniListFeedResult {
   topPicks: MediaTitle[];
 }
 
+export type AniListBrowseLayer =
+  | 'new-episodes'
+  | 'recently-added'
+  | 'trending'
+  | 'popular'
+  | 'top-rated';
+
+export type AniListFormatFilter = 'All' | ContentCategory;
+
+export interface AniListPagedResult {
+  items: MediaTitle[];
+  currentPage: number;
+  lastPage: number;
+  total: number;
+  hasNextPage: boolean;
+  perPage: number;
+}
+
+export interface AniListLayeredShowcaseResult {
+  newEpisodes: MediaTitle[];
+  recentlyAdded: MediaTitle[];
+  trending: MediaTitle[];
+  topRated: MediaTitle[];
+}
+
 const mediaDetailsCache = new Map<number, { data: MediaTitle; expiresAt: number }>();
 const mediaDetailsInFlight = new Map<number, Promise<MediaTitle | null>>();
 const searchResultCache = new Map<string, { data: MediaTitle[]; expiresAt: number }>();
 const searchResultInFlight = new Map<string, Promise<MediaTitle[]>>();
 const homeShelvesCache = new Map<string, { data: AniListHomeShelvesResult; expiresAt: number }>();
 const homeShelvesInFlight = new Map<string, Promise<AniListHomeShelvesResult>>();
+const browsePageCache = new Map<string, { data: AniListPagedResult; expiresAt: number }>();
+const browsePageInFlight = new Map<string, Promise<AniListPagedResult>>();
+const layeredShowcaseCache = new Map<
+  string,
+  { data: AniListLayeredShowcaseResult; expiresAt: number }
+>();
+const layeredShowcaseInFlight = new Map<string, Promise<AniListLayeredShowcaseResult>>();
 const liveAiringCache: { data: LiveAiringEpisode[] | null; expiresAt: number } = {
   data: null,
   expiresAt: 0,
@@ -382,14 +452,16 @@ let liveAiringInFlight: Promise<LiveAiringEpisode[]> | null = null;
 let cataloguePromiseInFlight: Promise<MediaTitle[]> | null = null;
 let cachedCatalogueMemory: MediaTitle[] | null = null;
 
-function warmTitleImages(items: MediaTitle[], limit = 24): void {
-  const effectiveLimit = isTvOrLowSpecDevice() ? Math.min(limit, 4) : limit;
+function warmTitleImages(items: MediaTitle[], limit = 48): void {
+  const effectiveLimit = isTvOrLowSpecDevice() ? Math.min(limit, 8) : limit;
   const urls: string[] = [];
-  for (const item of items) {
-    if (item.coverExtraLarge) urls.push(item.coverExtraLarge);
-    if (item.poster && item.poster !== item.coverExtraLarge) urls.push(item.poster);
-    if (item.backdrop && item.backdrop !== item.poster) urls.push(item.backdrop);
-    if (urls.length >= effectiveLimit * 2) break;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.poster) urls.push(item.poster);
+    if (i < 2 && item.backdrop && item.backdrop !== item.poster) {
+      urls.push(item.backdrop);
+    }
+    if (urls.length >= effectiveLimit) break;
   }
   preloadAniListImages(urls, effectiveLimit);
 }
@@ -646,22 +718,18 @@ export async function fetchAniListByCategory(
   category: ContentCategory,
   signal?: AbortSignal
 ): Promise<AniListFeedResult> {
-  const formats =
-    category === 'Movie'
-      ? ['MOVIE']
-      : category === 'Tv Show'
-        ? ['TV_SHORT', 'SPECIAL', 'OVA']
-        : ['TV', 'ONA'];
+  const formats = category === 'Movie' ? ['MOVIE'] : ['TV', 'ONA'];
+  const minPop = category === 'Movie' ? 1500 : 3000;
 
   const query = `
-    query ($formats: [MediaFormat]) {
+    query ($formats: [MediaFormat], $minPop: Int) {
       trending: Page(page: 1, perPage: 20) {
-        media(sort: TRENDING_DESC, type: ANIME, format_in: $formats, isAdult: false) {
+        media(sort: TRENDING_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
           ${MEDIA_FIELDS}
         }
       }
       topPicks: Page(page: 1, perPage: 10) {
-        media(sort: SCORE_DESC, type: ANIME, format_in: $formats, isAdult: false) {
+        media(sort: SCORE_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], popularity_greater: $minPop, isAdult: false) {
           ${MEDIA_FIELDS}
         }
       }
@@ -669,20 +737,20 @@ export async function fetchAniListByCategory(
   `;
 
   const data = await runAniListQuery<{
-    trending: { media: AniListMediaRaw[] };
-    topPicks: { media: AniListMediaRaw[] };
-  }>(query, { formats }, signal);
+    trending: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+    topPicks: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+  }>(query, { formats, minPop }, signal);
 
-  const trendingList = deduplicateTitles(
+  const trendingList = deduplicateByIdAndTitle(
     data.trending.media.map((m, index) =>
-      mapAniListMedia(m, index === 0 ? 'hero' : 'trending', category)
+      normalizeCatalogueMedia(m, index === 0 ? 'hero' : 'trending', category)
     )
   );
 
   const seenIds = new Set(trendingList.map((t) => t.id));
-  const topPicksList = deduplicateTitles(
+  const topPicksList = deduplicateByIdAndTitle(
     data.topPicks.media
-      .map((m) => mapAniListMedia(m, 'top-picks', category))
+      .map((m) => normalizeCatalogueMedia(m, 'top-picks', category))
       .filter((item) => !seenIds.has(item.id))
   );
 
@@ -694,6 +762,7 @@ export async function fetchAniListByCategory(
 
 const CATALOGUE_FIELDS = `
   id
+  idMal
   title {
     romaji
     english
@@ -727,15 +796,31 @@ const CATALOGUE_FIELDS = `
   synonyms
 `;
 
+function normalizeDedupKey(raw?: string | null): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
 function deduplicateByIdAndTitle(items: MediaTitle[]): MediaTitle[] {
   const seenIds = new Set<string>();
-  const seenTitles = new Set<string>();
+  const seenMalIds = new Set<number>();
+  const seenTitleYearCat = new Set<string>();
   const result: MediaTitle[] = [];
   for (const item of items) {
-    const key = item.title.toLowerCase().trim();
-    if (seenIds.has(item.id) || seenTitles.has(key)) continue;
+    if (!item || !item.id || !item.poster) continue;
+    const tKey = normalizeDedupKey(item.title);
+    const eKey = normalizeDedupKey(item.englishTitle);
+    const tYearCat = tKey ? `${tKey}::${item.year || 0}::${item.category}` : '';
+    const eYearCat = eKey ? `${eKey}::${item.year || 0}::${item.category}` : '';
+    if (seenIds.has(item.id)) continue;
+    if (item.malId && item.malId > 0 && seenMalIds.has(item.malId)) continue;
+    if (tYearCat && seenTitleYearCat.has(tYearCat)) continue;
+    if (eYearCat && seenTitleYearCat.has(eYearCat)) continue;
     seenIds.add(item.id);
-    seenTitles.add(key);
+    if (item.malId && item.malId > 0) seenMalIds.add(item.malId);
+    if (tYearCat) seenTitleYearCat.add(tYearCat);
+    if (eYearCat) seenTitleYearCat.add(eYearCat);
     result.push(item);
   }
   return result;
@@ -765,7 +850,7 @@ export async function searchAniList(
   const query = `
     query ($search: String, $genres: [String], $tags: [String], $sort: [MediaSort]) {
       Page(page: 1, perPage: 50) {
-        media(search: $search, genre_in: $genres, tag_in: $tags, sort: $sort, type: ANIME, isAdult: false) {
+        media(search: $search, genre_in: $genres, tag_in: $tags, sort: $sort, type: ANIME, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA, SPECIAL], isAdult: false) {
           ${CATALOGUE_FIELDS}
         }
       }
@@ -773,7 +858,7 @@ export async function searchAniList(
   `;
 
   const variables: Record<string, unknown> = {
-    sort: hasSearch ? ['POPULARITY_DESC'] : ['TRENDING_DESC'],
+    sort: hasSearch ? ['SEARCH_MATCH', 'POPULARITY_DESC'] : ['POPULARITY_DESC', 'TRENDING_DESC'],
   };
   if (hasSearch) variables.search = searchTerm.trim();
   if (genreIn && genreIn.length > 0) variables.genres = genreIn;
@@ -785,21 +870,15 @@ export async function searchAniList(
     }>(query, variables, signal);
 
     const mapped = deduplicateByIdAndTitle(
-      data.Page.media.map((m) => {
-        const normalizedRaw: AniListMediaRaw = {
-          ...m,
-          startDate: { year: m.startDate?.year ?? m.seasonYear ?? 2024 },
-          title: {
-            romaji: m.title.english || m.title.romaji,
-            english: m.title.romaji && m.title.romaji !== m.title.english ? m.title.romaji : undefined,
-          },
-        };
-        const titleItem = mapAniListMedia(normalizedRaw, 'trending');
-        if (hasGenre && genre && !titleItem.genres.some((g) => g.toLowerCase() === genre.toLowerCase())) {
-          titleItem.genres = [genre, ...titleItem.genres].slice(0, 8);
-        }
-        return titleItem;
-      })
+      data.Page.media
+        .filter((m) => m.format !== 'MUSIC')
+        .map((m) => {
+          const titleItem = normalizeCatalogueMedia(m, 'trending');
+          if (hasGenre && genre && !titleItem.genres.some((g) => g.toLowerCase() === genre.toLowerCase())) {
+            titleItem.genres = [genre, ...titleItem.genres].slice(0, 8);
+          }
+          return titleItem;
+        })
     );
 
     searchResultCache.set(cacheKey, {
@@ -836,7 +915,7 @@ export async function fetchAniListCatalogue(
         pageInfo {
           hasNextPage
         }
-        media(type: ANIME, sort: POPULARITY_DESC, isAdult: false) {
+        media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA, SPECIAL], status_in: [RELEASING, FINISHED], sort: POPULARITY_DESC, isAdult: false) {
           ${CATALOGUE_FIELDS}
         }
       }
@@ -844,12 +923,30 @@ export async function fetchAniListCatalogue(
   `;
 
   const lowSpec = isTvOrLowSpecDevice();
-  const totalPages = lowSpec ? 5 : 10;
+  const totalPages = lowSpec ? 4 : 6;
 
   cataloguePromiseInFlight = (async () => {
-    let accumulated: MediaTitle[] = [];
-    const batchSize = lowSpec ? 1 : 2;
     try {
+      const syncJson = await fetchSyncJson<{
+        mediaList?: (AniListMediaRaw & { seasonYear?: number | null })[];
+      }>('/api/sync/catalogue', signal, 6000);
+
+      if (syncJson && Array.isArray(syncJson.mediaList) && syncJson.mediaList.length > 0) {
+        const mappedFast = deduplicateByIdAndTitle(
+          syncJson.mediaList
+            .filter((m) => m.format !== 'MUSIC' && m.status !== 'NOT_YET_RELEASED')
+            .map((m) => normalizeCatalogueMedia(m, 'top-picks'))
+        );
+        if (mappedFast.length > 0) {
+          cachedCatalogueMemory = mappedFast;
+          warmTitleImages(mappedFast, lowSpec ? 6 : 24);
+          onProgress(mappedFast, totalPages, totalPages);
+          return mappedFast;
+        }
+      }
+
+      let accumulated: MediaTitle[] = [];
+      const batchSize = lowSpec ? 2 : 4;
       for (let startPage = 1; startPage <= totalPages; startPage += batchSize) {
         if (signal?.aborted) break;
         const pageNumbers = Array.from(
@@ -885,20 +982,10 @@ export async function fetchAniListCatalogue(
             continue;
           }
           if (!res.data) continue;
-          const mapped = res.data.Page.media.map((m) => {
-            const rawWithYear: AniListMediaRaw = {
-              ...m,
-              startDate: { year: m.startDate?.year ?? m.seasonYear ?? 2024 },
-              title: {
-                romaji: m.title.english || m.title.romaji,
-                english: m.title.romaji && m.title.romaji !== m.title.english ? m.title.romaji : undefined,
-              },
-            };
-            return mapAniListMedia(rawWithYear, 'top-picks');
-          });
+          const mapped = res.data.Page.media.map((m) => normalizeCatalogueMedia(m, 'top-picks'));
           accumulated = deduplicateByIdAndTitle([...accumulated, ...mapped]);
           if (res.page <= (lowSpec ? 1 : 2)) {
-            warmTitleImages(mapped, lowSpec ? 6 : 25);
+            warmTitleImages(mapped, lowSpec ? 6 : 24);
           }
           onProgress(accumulated, res.page, totalPages);
           if (!res.data.Page.pageInfo.hasNextPage) {
@@ -907,9 +994,6 @@ export async function fetchAniListCatalogue(
         }
 
         if (shouldStop) break;
-        if (lowSpec) {
-          await new Promise((r) => window.setTimeout(r, 60));
-        }
       }
 
       if (accumulated.length > 0) {
@@ -978,22 +1062,35 @@ export async function fetchLiveAiringEpisodes(
   `;
 
   liveAiringInFlight = (async () => {
-    const data = await runAniListQuery<{
-      recentlyAired: { airingSchedules: AiringScheduleRaw[] };
-      airingSoon: { airingSchedules: AiringScheduleRaw[] };
-    }>(query, { now: nowSeconds }, signal);
+    const syncJson = await fetchSyncJson<{
+      recentlyAired?: AiringScheduleRaw[];
+      airingSoon?: AiringScheduleRaw[];
+    }>('/api/sync/live-episodes', signal, 5000);
 
-    const merged = [
-      ...(data.recentlyAired?.airingSchedules ?? []),
-      ...(data.airingSoon?.airingSchedules ?? []),
-    ];
+    let merged: AiringScheduleRaw[] = [];
+    if (syncJson && (Array.isArray(syncJson.recentlyAired) || Array.isArray(syncJson.airingSoon))) {
+      merged = [
+        ...(syncJson.recentlyAired ?? []),
+        ...(syncJson.airingSoon ?? []),
+      ];
+    } else {
+      const data = await runAniListQuery<{
+        recentlyAired: { airingSchedules: AiringScheduleRaw[] };
+        airingSoon: { airingSchedules: AiringScheduleRaw[] };
+      }>(query, { now: nowSeconds }, signal);
+
+      merged = [
+        ...(data.recentlyAired?.airingSchedules ?? []),
+        ...(data.airingSoon?.airingSchedules ?? []),
+      ];
+    }
 
     const seenMediaIds = new Set<number>();
     const results: LiveAiringEpisode[] = [];
 
     for (const sched of merged) {
       const m = sched.media;
-      if (!m || m.isAdult) continue;
+      if (!m || m.isAdult || m.format === 'MUSIC') continue;
       if (seenMediaIds.has(m.id)) continue;
       seenMediaIds.add(m.id);
 
@@ -1007,19 +1104,22 @@ export async function fetchLiveAiringEpisodes(
       const normalizedRaw: AniListMediaRaw = {
         ...m,
         episodes: airedCount,
-        startDate: { year: m.startDate?.year ?? m.seasonYear ?? new Date().getFullYear() },
+        startDate: { year: m.startDate?.year ?? m.seasonYear ?? 0 },
         title: {
           romaji: m.title.english || m.title.romaji,
           english: m.title.romaji && m.title.romaji !== m.title.english ? m.title.romaji : undefined,
         },
       };
 
+      const mediaItem = mapAniListMedia(normalizedRaw, 'trending');
+      if (!mediaItem.poster) continue;
+
       results.push({
         scheduleId: sched.id,
         episodeNumber: sched.episode,
         airingAt: sched.airingAt,
         timeUntilAiring: sched.timeUntilAiring,
-        media: mapAniListMedia(normalizedRaw, 'trending'),
+        media: mediaItem,
       });
     }
 
@@ -1050,7 +1150,7 @@ function normalizeCatalogueMedia(
 ): MediaTitle {
   const normalizedRaw: AniListMediaRaw = {
     ...m,
-    startDate: { year: m.startDate?.year ?? m.seasonYear ?? new Date().getFullYear() },
+    startDate: { year: m.startDate?.year ?? m.seasonYear ?? 0 },
     title: {
       romaji: m.title.english || m.title.romaji,
       english:
@@ -1078,17 +1178,13 @@ export async function fetchAniListHomeShelves(
     return pendingShelf;
   }
 
-  const formats =
-    category === 'Movie'
-      ? ['MOVIE']
-      : category === 'Tv Show'
-        ? ['TV_SHORT', 'SPECIAL', 'OVA']
-        : ['TV', 'ONA'];
+  const formats = category === 'Movie' ? ['MOVIE'] : ['TV', 'ONA'];
+  const minTopPopularity = category === 'Movie' ? 1500 : 3000;
 
   const query = `
-    query ($formats: [MediaFormat]) {
+    query ($formats: [MediaFormat], $minTopPop: Int) {
       trending: Page(page: 1, perPage: 20) {
-        media(sort: TRENDING_DESC, type: ANIME, format_in: $formats, isAdult: false) {
+        media(sort: TRENDING_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
           ${MEDIA_FIELDS}
         }
       }
@@ -1098,17 +1194,17 @@ export async function fetchAniListHomeShelves(
         }
       }
       popular: Page(page: 1, perPage: 20) {
-        media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, isAdult: false) {
+        media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
           ${CATALOGUE_FIELDS}
         }
       }
       top: Page(page: 1, perPage: 20) {
-        media(sort: SCORE_DESC, type: ANIME, format_in: $formats, isAdult: false) {
+        media(sort: SCORE_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], popularity_greater: $minTopPop, isAdult: false) {
           ${CATALOGUE_FIELDS}
         }
       }
       action: Page(page: 1, perPage: 20) {
-        media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, genre: "Action", isAdult: false) {
+        media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], genre: "Action", isAdult: false) {
           ${CATALOGUE_FIELDS}
         }
       }
@@ -1116,30 +1212,62 @@ export async function fetchAniListHomeShelves(
   `;
 
   const reqPromise = (async () => {
-    const data = await runAniListQuery<{
-      trending: { media: AniListMediaRaw[] };
-      recentlyAdded: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
-      popular: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
-      top: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
-      action: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
-    }>(query, { formats }, signal);
+    type RawShelvesPayload = {
+      trending: (AniListMediaRaw & { seasonYear?: number | null })[];
+      recentlyAdded: (AniListMediaRaw & { seasonYear?: number | null })[];
+      popular: (AniListMediaRaw & { seasonYear?: number | null })[];
+      top: (AniListMediaRaw & { seasonYear?: number | null })[];
+      action: (AniListMediaRaw & { seasonYear?: number | null })[];
+    };
+
+    const syncJson = await fetchSyncJson<Partial<RawShelvesPayload>>(
+      `/api/sync/home-shelves?category=${encodeURIComponent(category)}`,
+      signal,
+      5000
+    );
+
+    let rawShelves: RawShelvesPayload;
+    if (syncJson && Array.isArray(syncJson.trending) && syncJson.trending.length > 0) {
+      rawShelves = {
+        trending: syncJson.trending,
+        recentlyAdded: Array.isArray(syncJson.recentlyAdded) ? syncJson.recentlyAdded : [],
+        popular: Array.isArray(syncJson.popular) ? syncJson.popular : [],
+        top: Array.isArray(syncJson.top) ? syncJson.top : [],
+        action: Array.isArray(syncJson.action) ? syncJson.action : [],
+      };
+    } else {
+      const data = await runAniListQuery<{
+        trending: { media: AniListMediaRaw[] };
+        recentlyAdded: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+        popular: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+        top: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+        action: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+      }>(query, { formats, minTopPop: minTopPopularity }, signal);
+      rawShelves = {
+        trending: data.trending.media,
+        recentlyAdded: data.recentlyAdded.media,
+        popular: data.popular.media,
+        top: data.top.media,
+        action: data.action.media,
+      };
+    }
 
     const trending = deduplicateByIdAndTitle(
-      data.trending.media.map((m, idx) =>
+      rawShelves.trending.map((m, idx) =>
         normalizeCatalogueMedia(m, idx === 0 ? 'hero' : 'trending', category)
       )
     );
     const recentlyAdded = deduplicateByIdAndTitle(
-      data.recentlyAdded.media.map((m) => normalizeCatalogueMedia(m, 'trending', category))
+      rawShelves.recentlyAdded.map((m) => normalizeCatalogueMedia(m, 'trending', category))
     );
     const popular = deduplicateByIdAndTitle(
-      data.popular.media.map((m) => normalizeCatalogueMedia(m, 'trending', category))
+      rawShelves.popular.map((m) => normalizeCatalogueMedia(m, 'trending', category))
     );
     const top = deduplicateByIdAndTitle(
-      data.top.media.map((m) => normalizeCatalogueMedia(m, 'top-picks', category))
+      rawShelves.top.map((m) => normalizeCatalogueMedia(m, 'top-picks', category))
     );
     const action = deduplicateByIdAndTitle(
-      data.action.media.map((m) => normalizeCatalogueMedia(m, 'trending', category))
+      rawShelves.action.map((m) => normalizeCatalogueMedia(m, 'trending', category))
     );
 
     const syncedAt = new Date().toLocaleTimeString([], {
@@ -1166,6 +1294,336 @@ export async function fetchAniListHomeShelves(
   });
 
   homeShelvesInFlight.set(category, reqPromise);
+  return reqPromise;
+}
+
+function resolveAniListFormats(format: AniListFormatFilter): string[] {
+  if (format === 'Movie') return ['MOVIE'];
+  if (format === 'Series') return ['TV', 'TV_SHORT', 'OVA', 'ONA', 'SPECIAL'];
+  return ['TV', 'TV_SHORT', 'MOVIE', 'OVA', 'ONA', 'SPECIAL'];
+}
+
+function getBrowseLayerSort(layer: AniListBrowseLayer): string[] {
+  switch (layer) {
+    case 'new-episodes':
+      return ['TRENDING_DESC', 'UPDATED_AT_DESC'];
+    case 'recently-added':
+      return ['START_DATE_DESC', 'POPULARITY_DESC'];
+    case 'top-rated':
+      return ['SCORE_DESC', 'POPULARITY_DESC'];
+    case 'popular':
+      return ['POPULARITY_DESC'];
+    case 'trending':
+    default:
+      return ['TRENDING_DESC', 'POPULARITY_DESC'];
+  }
+}
+
+export async function fetchAniListBrowsePage(options: {
+  page?: number;
+  perPage?: number;
+  genre?: string;
+  format?: AniListFormatFilter;
+  layer?: AniListBrowseLayer;
+  liveEpisodes?: LiveAiringEpisode[];
+  signal?: AbortSignal;
+}): Promise<AniListPagedResult> {
+  const page = Math.max(1, Math.floor(options.page ?? 1));
+  const perPage = Math.min(48, Math.max(12, Math.floor(options.perPage ?? 24)));
+  const genre = (options.genre || 'All').trim() || 'All';
+  const format: AniListFormatFilter = options.format ?? 'All';
+  const layer: AniListBrowseLayer = options.layer ?? 'popular';
+  const signal = options.signal;
+
+  // Never serve New Episodes layer when Movies-only is active
+  if (layer === 'new-episodes' && format === 'Movie') {
+    return {
+      items: [],
+      currentPage: 1,
+      lastPage: 1,
+      total: 0,
+      hasNextPage: false,
+      perPage,
+    };
+  }
+
+  const cacheKey = `${layer}::${format}::${genre.toLowerCase()}::p${page}::n${perPage}`;
+  const cached = browsePageCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    warmTitleImages(cached.data.items, 18);
+    return cached.data;
+  }
+
+  const existing = browsePageInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const { genreIn, tagIn } = resolveAniListGenreOrTag(genre);
+  const formats = resolveAniListFormats(format);
+  const sort = getBrowseLayerSort(layer);
+  const statusIn = layer === 'new-episodes' ? ['RELEASING'] : ['RELEASING', 'FINISHED'];
+  const minPop = layer === 'top-rated' ? (format === 'Movie' ? 600 : 1200) : undefined;
+  const overrideCat = format === 'Movie' ? 'Movie' : format === 'Series' ? 'Series' : undefined;
+
+  const query = `
+    query (
+      $page: Int,
+      $perPage: Int,
+      $formats: [MediaFormat],
+      $statusIn: [MediaStatus],
+      $genres: [String],
+      $tags: [String],
+      $sort: [MediaSort],
+      $minPop: Int
+    ) {
+      Page(page: $page, perPage: $perPage) {
+        pageInfo {
+          currentPage
+          lastPage
+          total
+          hasNextPage
+          perPage
+        }
+        media(
+          type: ANIME,
+          format_in: $formats,
+          status_in: $statusIn,
+          genre_in: $genres,
+          tag_in: $tags,
+          sort: $sort,
+          popularity_greater: $minPop,
+          isAdult: false
+        ) {
+          ${CATALOGUE_FIELDS}
+        }
+      }
+    }
+  `;
+
+  const variables: Record<string, unknown> = {
+    page,
+    perPage,
+    formats,
+    statusIn,
+    sort,
+  };
+  if (genreIn && genreIn.length > 0) variables.genres = genreIn;
+  if (tagIn && tagIn.length > 0) variables.tags = tagIn;
+  if (typeof minPop === 'number') variables.minPop = minPop;
+
+  const reqPromise = (async (): Promise<AniListPagedResult> => {
+    const data = await runAniListQuery<{
+      Page: {
+        pageInfo: {
+          currentPage?: number | null;
+          lastPage?: number | null;
+          total?: number | null;
+          hasNextPage?: boolean | null;
+          perPage?: number | null;
+        };
+        media: (AniListMediaRaw & { seasonYear?: number | null })[];
+      };
+    }>(query, variables, signal, undefined, 7000);
+
+    const hasGenreFilter = Boolean(genre && genre !== 'All');
+    let mapped = deduplicateByIdAndTitle(
+      (data.Page?.media ?? [])
+        .filter((m) => m.format !== 'MUSIC' && m.status !== 'NOT_YET_RELEASED')
+        .map((m) => {
+          const item = normalizeCatalogueMedia(
+            m,
+            layer === 'top-rated' ? 'top-picks' : 'trending',
+            overrideCat
+          );
+          if (
+            hasGenreFilter &&
+            !item.genres.some((g) => g.toLowerCase() === genre.toLowerCase())
+          ) {
+            item.genres = [genre, ...item.genres].slice(0, 8);
+          }
+          return item;
+        })
+    );
+
+    // On Page 1 of New Episodes, lead with live AniList AiringSchedule drops matching format/genre
+    if (layer === 'new-episodes' && page === 1 && Array.isArray(options.liveEpisodes)) {
+      const liveMatches = options.liveEpisodes
+        .map((e) => e.media)
+        .filter((m) => {
+          if (m.category === 'Movie' || !m.poster) return false;
+          if (!hasGenreFilter) return true;
+          const gl = genre.toLowerCase();
+          return m.genres.some((g) => g.toLowerCase().includes(gl));
+        });
+      if (liveMatches.length > 0) {
+        mapped = deduplicateByIdAndTitle([...liveMatches, ...mapped]).slice(0, perPage);
+      }
+    }
+
+    const pi = data.Page?.pageInfo;
+    const total = typeof pi?.total === 'number' && pi.total > 0 ? pi.total : mapped.length;
+    const rawLast =
+      typeof pi?.lastPage === 'number' && pi.lastPage > 0
+        ? pi.lastPage
+        : Math.max(1, Math.ceil(total / perPage));
+    const currentPage = typeof pi?.currentPage === 'number' && pi.currentPage > 0 ? pi.currentPage : page;
+
+    const result: AniListPagedResult = {
+      items: mapped,
+      currentPage,
+      lastPage: Math.max(currentPage, rawLast),
+      total,
+      hasNextPage: Boolean(pi?.hasNextPage),
+      perPage,
+    };
+
+    browsePageCache.set(cacheKey, {
+      data: result,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    warmTitleImages(mapped, 18);
+    return result;
+  })().finally(() => {
+    browsePageInFlight.delete(cacheKey);
+  });
+
+  browsePageInFlight.set(cacheKey, reqPromise);
+  return reqPromise;
+}
+
+export async function fetchAniListLayeredShowcase(options: {
+  genre?: string;
+  format?: AniListFormatFilter;
+  liveEpisodes?: LiveAiringEpisode[];
+  signal?: AbortSignal;
+}): Promise<AniListLayeredShowcaseResult> {
+  const genre = (options.genre || 'All').trim() || 'All';
+  const format: AniListFormatFilter = options.format ?? 'All';
+  const signal = options.signal;
+
+  const cacheKey = `${format}::${genre.toLowerCase()}`;
+  const cached = layeredShowcaseCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    warmTitleImages(
+      [...cached.data.newEpisodes, ...cached.data.recentlyAdded, ...cached.data.trending],
+      24
+    );
+    return cached.data;
+  }
+
+  const existing = layeredShowcaseInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const { genreIn, tagIn } = resolveAniListGenreOrTag(genre);
+  const formats = resolveAniListFormats(format);
+  const overrideCat = format === 'Movie' ? 'Movie' : format === 'Series' ? 'Series' : undefined;
+  const minTopPop = format === 'Movie' ? 600 : 1200;
+  const includeNewEpisodes = format !== 'Movie';
+
+  const query = `
+    query (
+      $formats: [MediaFormat],
+      $genres: [String],
+      $tags: [String],
+      $minTopPop: Int
+    ) {
+      ${
+        includeNewEpisodes
+          ? `newEpisodes: Page(page: 1, perPage: 15) {
+              media(type: ANIME, format_in: $formats, status_in: [RELEASING], genre_in: $genres, tag_in: $tags, sort: [TRENDING_DESC, UPDATED_AT_DESC], isAdult: false) {
+                ${CATALOGUE_FIELDS}
+              }
+            }`
+          : ''
+      }
+      recentlyAdded: Page(page: 1, perPage: 15) {
+        media(type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], genre_in: $genres, tag_in: $tags, sort: [START_DATE_DESC, POPULARITY_DESC], isAdult: false) {
+          ${CATALOGUE_FIELDS}
+        }
+      }
+      trending: Page(page: 1, perPage: 15) {
+        media(type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], genre_in: $genres, tag_in: $tags, sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) {
+          ${CATALOGUE_FIELDS}
+        }
+      }
+      topRated: Page(page: 1, perPage: 15) {
+        media(type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], genre_in: $genres, tag_in: $tags, sort: [SCORE_DESC, POPULARITY_DESC], popularity_greater: $minTopPop, isAdult: false) {
+          ${CATALOGUE_FIELDS}
+        }
+      }
+    }
+  `;
+
+  const variables: Record<string, unknown> = {
+    formats,
+    minTopPop,
+  };
+  if (genreIn && genreIn.length > 0) variables.genres = genreIn;
+  if (tagIn && tagIn.length > 0) variables.tags = tagIn;
+
+  const hasGenreFilter = Boolean(genre && genre !== 'All');
+  const mapLayerList = (
+    rawList: (AniListMediaRaw & { seasonYear?: number | null })[] | undefined,
+    section: 'trending' | 'top-picks'
+  ) =>
+    deduplicateByIdAndTitle(
+      (rawList ?? [])
+        .filter((m) => m.format !== 'MUSIC' && m.status !== 'NOT_YET_RELEASED')
+        .map((m) => {
+          const item = normalizeCatalogueMedia(m, section, overrideCat);
+          if (
+            hasGenreFilter &&
+            !item.genres.some((g) => g.toLowerCase() === genre.toLowerCase())
+          ) {
+            item.genres = [genre, ...item.genres].slice(0, 8);
+          }
+          return item;
+        })
+    );
+
+  const reqPromise = (async (): Promise<AniListLayeredShowcaseResult> => {
+    const data = await runAniListQuery<{
+      newEpisodes?: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+      recentlyAdded?: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+      trending?: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+      topRated?: { media: (AniListMediaRaw & { seasonYear?: number | null })[] };
+    }>(query, variables, signal, undefined, 7000);
+
+    let newEpisodes = includeNewEpisodes ? mapLayerList(data.newEpisodes?.media, 'trending') : [];
+    if (includeNewEpisodes && Array.isArray(options.liveEpisodes)) {
+      const liveMatches = options.liveEpisodes
+        .map((e) => e.media)
+        .filter((m) => {
+          if (m.category === 'Movie' || !m.poster) return false;
+          if (!hasGenreFilter) return true;
+          const gl = genre.toLowerCase();
+          return m.genres.some((g) => g.toLowerCase().includes(gl));
+        });
+      if (liveMatches.length > 0) {
+        newEpisodes = deduplicateByIdAndTitle([...liveMatches, ...newEpisodes]).slice(0, 15);
+      }
+    }
+
+    const result: AniListLayeredShowcaseResult = {
+      newEpisodes,
+      recentlyAdded: mapLayerList(data.recentlyAdded?.media, 'trending'),
+      trending: mapLayerList(data.trending?.media, 'trending'),
+      topRated: mapLayerList(data.topRated?.media, 'top-picks'),
+    };
+
+    layeredShowcaseCache.set(cacheKey, {
+      data: result,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    warmTitleImages(
+      [...result.newEpisodes, ...result.recentlyAdded, ...result.trending, ...result.topRated],
+      28
+    );
+    return result;
+  })().finally(() => {
+    layeredShowcaseInFlight.delete(cacheKey);
+  });
+
+  layeredShowcaseInFlight.set(cacheKey, reqPromise);
   return reqPromise;
 }
 
@@ -1498,57 +1956,24 @@ export function getCurrentWeekWindow(): { startSec: number; endSec: number } {
   };
 }
 
-export async function syncAniListWeeklySchedule(
+export async function fetchAniListWatchingMediaIds(
   account: AniListViewerAccount | null,
   signal?: AbortSignal
-): Promise<{
+): Promise<WatchingMediaRaw[]> {
+  if (!account) return [];
+  return fetchWatchingListRaw(account, signal).catch(() => [] as WatchingMediaRaw[]);
+}
+
+export function buildAniListWeeklyScheduleResult(
+  schedulePages: AiringScheduleRaw[],
+  watchingRaw: WatchingMediaRaw[],
+  startSec: number,
+  endSec: number
+): {
   items: WeeklyScheduleItem[];
   watchingMediaIds: number[];
   syncedAt: number;
-}> {
-  const { startSec, endSec } = getCurrentWeekWindow();
-
-  const scheduleQuery = `
-    query ($page: Int, $start: Int, $end: Int) {
-      Page(page: $page, perPage: 50) {
-        pageInfo {
-          hasNextPage
-        }
-        airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
-          id
-          airingAt
-          timeUntilAiring
-          episode
-          media {
-            isAdult
-            ${CATALOGUE_FIELDS}
-          }
-        }
-      }
-    }
-  `;
-
-  const [watchingRaw, schedulePages] = await Promise.all([
-    account
-      ? fetchWatchingListRaw(account, signal).catch(() => [] as WatchingMediaRaw[])
-      : Promise.resolve([] as WatchingMediaRaw[]),
-    (async () => {
-      const collected: AiringScheduleRaw[] = [];
-      for (let page = 1; page <= 4; page++) {
-        if (signal?.aborted) break;
-        const pageData = await runAniListQuery<{
-          Page: {
-            pageInfo: { hasNextPage: boolean };
-            airingSchedules: AiringScheduleRaw[];
-          };
-        }>(scheduleQuery, { page, start: startSec, end: endSec }, signal);
-        collected.push(...(pageData.Page.airingSchedules ?? []));
-        if (!pageData.Page.pageInfo.hasNextPage) break;
-      }
-      return collected;
-    })(),
-  ]);
-
+} {
   const watchingIdSet = new Set<number>();
   for (const w of watchingRaw) {
     watchingIdSet.add(w.id);
@@ -1560,6 +1985,7 @@ export async function syncAniListWeeklySchedule(
   for (const sched of schedulePages) {
     const m = sched.media;
     if (!m || m.isAdult) continue;
+    if (sched.airingAt < startSec || sched.airingAt > endSec) continue;
     const dedupeKey = `${m.id}-${sched.episode}`;
     if (seenKey.has(dedupeKey)) continue;
     seenKey.add(dedupeKey);
@@ -1632,6 +2058,62 @@ export async function syncAniListWeeklySchedule(
     watchingMediaIds: Array.from(watchingIdSet),
     syncedAt: Date.now(),
   };
+}
+
+export async function syncAniListWeeklySchedule(
+  account: AniListViewerAccount | null,
+  signal?: AbortSignal
+): Promise<{
+  items: WeeklyScheduleItem[];
+  watchingMediaIds: number[];
+  syncedAt: number;
+}> {
+  const { startSec, endSec } = getCurrentWeekWindow();
+
+  const scheduleQuery = `
+    query ($page: Int, $start: Int, $end: Int) {
+      Page(page: $page, perPage: 50) {
+        pageInfo {
+          hasNextPage
+        }
+        airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+          id
+          airingAt
+          timeUntilAiring
+          episode
+          media {
+            isAdult
+            ${CATALOGUE_FIELDS}
+          }
+        }
+      }
+    }
+  `;
+
+  const [watchingRaw, schedulePages] = await Promise.all([
+    fetchAniListWatchingMediaIds(account, signal),
+    (async () => {
+      const outcomes = await Promise.allSettled(
+        [1, 2, 3].map((page) =>
+          runAniListQuery<{
+            Page: {
+              pageInfo: { hasNextPage: boolean };
+              airingSchedules: AiringScheduleRaw[];
+            };
+          }>(scheduleQuery, { page, start: startSec, end: endSec }, signal)
+        )
+      );
+      const collected: AiringScheduleRaw[] = [];
+      for (const outcome of outcomes) {
+        if (outcome.status === 'fulfilled' && Array.isArray(outcome.value.Page?.airingSchedules)) {
+          collected.push(...outcome.value.Page.airingSchedules);
+        }
+      }
+      return collected;
+    })(),
+  ]);
+
+  return buildAniListWeeklyScheduleResult(schedulePages, watchingRaw, startSec, endSec);
 }
 
 /**

@@ -134,7 +134,9 @@ export function fuzzyScore(query: string, title: string): number {
 }
 
 function scoreSingleCharMatch(lowerChar: string, item: MediaTitle): number {
-  const candidates = [item.title, item.englishTitle].filter(Boolean) as string[];
+  const candidates = [item.title, item.englishTitle, ...(item.synonyms ?? [])].filter(
+    Boolean
+  ) as string[];
   let best = 0;
   for (const raw of candidates) {
     const t = raw.toLowerCase().trim();
@@ -164,29 +166,38 @@ export function scoreTitleMatch(query: string, item: MediaTitle): number {
 
   const primaryScore = fuzzyScore(q, item.title);
   const englishScore = item.englishTitle ? fuzzyScore(q, item.englishTitle) : 0;
+  let synonymScore = 0;
+  if (Array.isArray(item.synonyms) && item.synonyms.length > 0) {
+    for (const syn of item.synonyms) {
+      if (!syn) continue;
+      const s = fuzzyScore(q, syn);
+      if (s > synonymScore) synonymScore = s;
+    }
+  }
   const genreMatch =
     q.length >= 3 && item.genres.some((g) => g.toLowerCase().includes(q)) ? 68 : 0;
   const yearMatch = q.length === 4 && String(item.year) === q ? 72 : 0;
 
-  return Math.round(Math.max(primaryScore, englishScore, genreMatch, yearMatch));
+  return Math.round(Math.max(primaryScore, englishScore, synonymScore, genreMatch, yearMatch));
 }
 
 export function runFuzzySearch(
   pool: MediaTitle[],
   query: string,
-  genre = 'All',
-  limit = 30
+  genre = '',
+  limit = 250
 ): FuzzyScoredTitle[] {
   const trimmed = query.trim();
-  const genreFiltered =
-    genre === 'All'
-      ? pool
-      : pool.filter((item) =>
-          item.genres.some((g) => g.toLowerCase().includes(genre.toLowerCase()))
-        );
+  const normalizedGenre = genre.trim();
+  const hasGenreFilter = Boolean(normalizedGenre) && normalizedGenre !== 'All';
+  const genreFiltered = !hasGenreFilter
+    ? pool
+    : pool.filter((item) =>
+        item.genres.some((g) => g.toLowerCase().includes(normalizedGenre.toLowerCase()))
+      );
 
   if (!trimmed) {
-    return genreFiltered.map((item) => ({ item, score: 100 }));
+    return genreFiltered.slice(0, limit).map((item) => ({ item, score: 100 }));
   }
 
   if (trimmed.length === 1) {
@@ -209,7 +220,7 @@ export function runFuzzySearch(
       item,
       score: scoreTitleMatch(trimmed, item),
     }))
-    .filter((entry) => entry.score > 45)
+    .filter((entry) => entry.score >= 38)
     .sort(
       (a, b) =>
         b.score - a.score || (b.item.popularity ?? 0) - (a.item.popularity ?? 0)
@@ -220,13 +231,15 @@ export function runFuzzySearch(
 export function getTitleAutoSuggestions(
   query: string,
   pool: MediaTitle[],
-  genre = 'All',
+  genre = '',
   limit = 8
 ): TitleAutoSuggestion[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
 
   const lower = trimmed.toLowerCase();
+  const normalizedGenre = genre.trim();
+  const hasGenreFilter = Boolean(normalizedGenre) && normalizedGenre !== 'All';
   const matched = runFuzzySearch(pool, trimmed, genre, limit * 2);
   const suggestions: TitleAutoSuggestion[] = [];
   const seenKeys = new Set<string>();
@@ -240,8 +253,12 @@ export function getTitleAutoSuggestions(
       subtitle:
         entry.item.englishTitle &&
         entry.item.englishTitle.toLowerCase() !== key
-          ? `${entry.item.englishTitle} · ${entry.item.year}`
-          : `${entry.item.category} · ${entry.item.year}`,
+          ? entry.item.year > 0
+            ? `${entry.item.englishTitle} · ${entry.item.year}`
+            : entry.item.englishTitle
+          : entry.item.year > 0
+            ? `${entry.item.category} · ${entry.item.year}`
+            : entry.item.category,
       item: entry.item,
       score: entry.score,
     });
@@ -251,7 +268,7 @@ export function getTitleAutoSuggestions(
   }
 
   // Fill remaining slots with well-known anime title suggestions matching the typed word/letter
-  if (genre === 'All' && suggestions.length < limit) {
+  if (!hasGenreFilter && suggestions.length < limit) {
     const seedMatches = POPULAR_ANIME_SEED_SUGGESTIONS.map((seedTitle) => {
       const sLower = seedTitle.toLowerCase();
       let score = 0;

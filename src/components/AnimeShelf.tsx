@@ -31,14 +31,14 @@ export const AnimeCard = memo(function AnimeCard({
         triggerHaptic('light');
         onSelect(item);
       }}
-      className={`app-card-press ${
+      className={`app-card-press card-optimize ${
         isRow
           ? 'min-w-[112px] w-[112px] max-w-[112px] sm:min-w-[150px] sm:w-[150px] sm:max-w-[150px] shrink-0 snap-start'
           : 'min-w-0 w-full'
       } text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521] rounded-xl`}
     >
       <div
-        className={`relative w-full overflow-hidden bg-[#141519] ring-1 ring-white/[0.07] group-hover:ring-[#f47521]/60 transition-[transform,box-shadow,border-color] duration-200 md:group-hover:-translate-y-0.5 ${
+        className={`relative w-full overflow-hidden bg-[#141519] ring-1 ring-white/[0.07] group-hover:ring-[#f47521]/60 transition-transform duration-150 md:group-hover:-translate-y-0.5 ${
           isRow ? 'h-[164px] sm:h-[218px] rounded-xl' : 'aspect-[2/3] h-auto rounded-xl'
         }`}
       >
@@ -46,7 +46,8 @@ export const AnimeCard = memo(function AnimeCard({
           src={item.poster}
           alt={item.title}
           fallbackTitle={item.title}
-          className="w-full h-full object-cover transition-transform duration-300 md:group-hover:scale-105"
+          eager={isRow}
+          className="w-full h-full object-cover transition-transform duration-150 md:group-hover:scale-105"
         />
         <div
           aria-hidden="true"
@@ -70,7 +71,11 @@ export const AnimeCard = memo(function AnimeCard({
           <span aria-hidden="true">·</span>
           <span className="truncate">
             {formatType}
-            {item.episodesCount > 0 ? ` · ${item.episodesCount} EP` : ` · ${item.year}`}
+            {item.episodesCount > 0
+              ? ` · ${item.episodesCount} EP`
+              : item.year > 0
+                ? ` · ${item.year}`
+                : ''}
           </span>
         </p>
       )}

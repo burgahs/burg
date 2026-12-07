@@ -35,6 +35,7 @@ import {
 } from '@/src/services/donation';
 import {
   APP_UPDATE_EVENT,
+  CURRENT_APP_VERSION,
   DEFAULT_APP_UPDATE_CONFIG,
   getLocalAppUpdateConfig,
   saveAppUpdateConfig,
@@ -422,7 +423,10 @@ export function AdminPanelModal({
     try {
       const saved = await saveAppUpdateConfig(DEFAULT_APP_UPDATE_CONFIG);
       setUpdateConfig(saved);
-      setUpdateFeedback({ type: 'success', text: 'App update broadcast reset to v2.4.0 (OFF)' });
+      setUpdateFeedback({
+        type: 'success',
+        text: `App update broadcast reset to v${CURRENT_APP_VERSION} (OFF)`,
+      });
       onShowToast?.('App update config reset');
     } catch (err) {
       setUpdateFeedback({
@@ -1333,7 +1337,7 @@ export function AdminPanelModal({
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-white">Broadcast App Update</p>
                       <p className="text-[11px] text-zinc-400">
-                        Prompt users on launch &amp; Settings when newer than v2.4.0
+                        Prompt users on launch &amp; Settings when newer than v{CURRENT_APP_VERSION}
                       </p>
                     </div>
                     <button
@@ -1496,35 +1500,35 @@ export function AdminPanelModal({
                     <button
                       type="button"
                       onClick={() => {
-                        setNewServerName('Reanime');
+                        setNewServerName('BURG Server 1');
                         setNewServerUrl('/stream/reanime/{id}/{lang}/{episode}');
                         setFormFeedback(null);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-[#141519] hover:bg-[#1f2027] border border-zinc-800 text-[11px] font-semibold text-zinc-200 cursor-pointer"
                     >
-                      + Reanime
+                      + BURG Server 1
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        setNewServerName('HiAnime');
+                        setNewServerName('BURG Server 2');
                         setNewServerUrl('/stream/hianime/{id}/{lang}/{episode}');
                         setFormFeedback(null);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-[#141519] hover:bg-[#1f2027] border border-zinc-800 text-[11px] font-semibold text-zinc-200 cursor-pointer"
                     >
-                      + HiAnime
+                      + BURG Server 2
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        setNewServerName('AniPM Embed');
-                        setNewServerUrl('https://ani.pm/embed/ani/{id}/{episode}/{lang}');
+                        setNewServerName('BURG Server 3');
+                        setNewServerUrl('/stream/anipm/{id}/{lang}/{episode}');
                         setFormFeedback(null);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-[#141519] hover:bg-[#1f2027] border border-zinc-800 text-[11px] font-semibold text-zinc-200 cursor-pointer"
                     >
-                      + AniPM Embed
+                      + BURG Server 3
                     </button>
                   </div>
                 </h3>

@@ -363,8 +363,7 @@ export async function syncGoogleWatchlistToggle(
         uid: safeUid,
         titleId: safeTitleId,
         title: clampText(title.title || 'Untitled Anime', 200) || 'Untitled Anime',
-        category:
-          title.category === 'Movie' || title.category === 'Tv Show' ? title.category : 'Series',
+        category: title.category === 'Movie' ? 'Movie' : 'Series',
         addedAt: serverTimestamp(),
       };
       const safePoster = clampText(title.poster, 600);
@@ -1016,8 +1015,7 @@ export async function syncGoogleProfileWatchlistToggle(
         uid: safeUid,
         titleId: safeTitleId,
         title: clampText(title.title || 'Untitled Anime', 200) || 'Untitled Anime',
-        category:
-          title.category === 'Movie' || title.category === 'Tv Show' ? title.category : 'Series',
+        category: title.category === 'Movie' ? 'Movie' : 'Series',
         addedAt: serverTimestamp(),
       };
       const safePoster = clampText(title.poster, 600);

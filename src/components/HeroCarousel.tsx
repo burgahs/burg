@@ -29,6 +29,7 @@ export function HeroCarousel({
 }: HeroCarouselProps) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
+  const isTouchingRef = useRef(false);
   const touchStartX = useRef<number | null>(null);
   const touchDeltaX = useRef<number>(0);
   const didSwipeRef = useRef(false);
@@ -59,7 +60,9 @@ export function HeroCarousel({
 
     const intervalMs = isTvModeActive() ? 12000 : 5500;
     const timer = window.setInterval(() => {
-      setActiveIndex((prev) => (prev + 1) % count);
+      if (!isTouchingRef.current) {
+        setActiveIndex((prev) => (prev + 1) % count);
+      }
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [count, isPaused, pausedExternally]);
@@ -77,10 +80,10 @@ export function HeroCarousel({
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    isTouchingRef.current = true;
     touchStartX.current = e.touches[0]?.clientX ?? null;
     touchDeltaX.current = 0;
     didSwipeRef.current = false;
-    setIsPaused(true);
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -90,7 +93,8 @@ export function HeroCarousel({
   };
 
   const handleTouchEnd = () => {
-    if (Math.abs(touchDeltaX.current) > 40) {
+    isTouchingRef.current = false;
+    if (Math.abs(touchDeltaX.current) > 36) {
       didSwipeRef.current = true;
       if (touchDeltaX.current < 0) {
         goNext();
@@ -99,11 +103,10 @@ export function HeroCarousel({
       }
       window.setTimeout(() => {
         didSwipeRef.current = false;
-      }, 250);
+      }, 220);
     }
     touchStartX.current = null;
     touchDeltaX.current = 0;
-    setIsPaused(false);
   };
 
   return (
@@ -119,7 +122,7 @@ export function HeroCarousel({
     >
       {/* Sliding Track */}
       <div
-        className="flex h-full transition-transform duration-500 ease-[cubic-bezier(.2,.8,.2,1)] will-change-transform"
+        className="flex h-full transition-transform duration-300 ease-[cubic-bezier(.2,.85,.25,1)] will-change-transform"
         style={{ transform: `translate3d(-${safeIndex * 100}%, 0, 0)` }}
       >
         {slides.map((slide, idx) => {
@@ -158,8 +161,12 @@ export function HeroCarousel({
               <div className="absolute bottom-0 left-0 right-0 p-[12px] sm:p-7 md:p-10 flex flex-col md:flex-row md:items-end justify-between gap-2.5 sm:gap-4 pointer-events-none z-10">
                 <div className="max-w-xl space-y-1 sm:space-y-2 pr-1">
                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-medium text-zinc-200 tabular-nums">
-                    <span>{slide.year}</span>
-                    <span aria-hidden="true">·</span>
+                    {slide.year > 0 && (
+                      <>
+                        <span>{slide.year}</span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
                     <span>{slide.genres.slice(0, 2).join(', ')}</span>
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1 text-white font-semibold">
@@ -229,7 +236,7 @@ export function HeroCarousel({
                       onToggleMyList(slide.id);
                     }}
                     aria-label={inList ? 'Remove from My List' : 'Add to My List'}
-                    className="app-press min-h-[36px] sm:min-h-[44px] px-3.5 sm:px-4 inline-flex items-center justify-center gap-1.5 rounded-full bg-black/75 hover:bg-black/95 backdrop-blur-sm border border-white/20 text-white text-[12px] sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#f47521]"
+                    className="app-press min-h-[36px] sm:min-h-[44px] px-3.5 sm:px-4 inline-flex items-center justify-center gap-1.5 rounded-full bg-black/80 hover:bg-black/95 border border-white/20 text-white text-[12px] sm:text-sm font-semibold transition-colors duration-100 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#f47521]"
                   >
                     {inList ? (
                       <>

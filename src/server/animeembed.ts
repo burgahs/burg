@@ -62,9 +62,15 @@ function parseEmbedConfigSession(html: string): string {
 async function fetchTextWithTimeout(
   url: string,
   headers: Record<string, string>,
-  timeoutMs: number
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<{ ok: boolean; status: number; text: string }> {
+  if (externalSignal?.aborted) {
+    return { ok: false, status: 0, text: '' };
+  }
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
@@ -78,6 +84,7 @@ async function fetchTextWithTimeout(
     return { ok: false, status: 0, text: '' };
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -110,7 +117,7 @@ async function extractAnimeEmbedForMode(
   anilistId: string,
   episodeNumber: number,
   audioMode: 'sub' | 'dub',
-  timeoutMs = 7000
+  timeoutMs = 2000
 ): Promise<AnimeEmbedResolvedStream | null> {
   const cleanId = String(anilistId || '').replace(/^anilist-/i, '').trim();
   if (!cleanId) return null;
@@ -138,87 +145,99 @@ async function extractAnimeEmbedForMode(
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         Referer: `${ANIMEEMBED_ORIGIN}/`,
       },
-      Math.min(timeoutMs, 5000)
+      Math.min(timeoutMs, 1800)
     );
     if (!embedRes.ok || !embedRes.text) {
+      if (streamCache.size > 250) streamCache.clear();
+      streamCache.set(cacheKey, { expiresAt: Date.now() + 180_000, stream: null });
       return null;
     }
 
     const session = parseEmbedConfigSession(embedRes.text);
     if (!session) {
+      if (streamCache.size > 250) streamCache.clear();
+      streamCache.set(cacheKey, { expiresAt: Date.now() + 180_000, stream: null });
       return null;
     }
 
     const serversToTry: Array<1 | 2> = [1, 2];
-    for (const srvNum of serversToTry) {
-      const apiUrl = `${ANIMEEMBED_ORIGIN}/internal/source?session=${encodeURIComponent(session)}&server=${srvNum}`;
-      const srcRes = await fetchTextWithTimeout(
-        apiUrl,
-        {
-          'User-Agent': ANIMEEMBED_UA,
-          Accept: 'application/json, text/plain, */*',
-          Referer: embedUrl,
-          Origin: ANIMEEMBED_ORIGIN,
-        },
-        Math.min(timeoutMs, 5000)
-      );
-      if (!srcRes.ok || !srcRes.text) {
-        continue;
-      }
-
-      interface AnimeEmbedSourcePayload {
-        source?: string;
-        intro?: unknown;
-        outro?: unknown;
-        tracks?: Array<{ file?: string; url?: string; label?: string; kind?: string }>;
-      }
-      let payload: AnimeEmbedSourcePayload | null = null;
-      try {
-        payload = JSON.parse(srcRes.text) as AnimeEmbedSourcePayload;
-      } catch {
-        payload = null;
-      }
-
-      const absStreamUrl = payload?.source ? resolveAbsoluteAnimeEmbedUrl(payload.source) : null;
-      if (!absStreamUrl) {
-        continue;
-      }
-
-      const subtitles: AnimeEmbedSubtitleTrack[] = [];
-      const seenSubUrls = new Set<string>();
-      if (Array.isArray(payload?.tracks)) {
-        for (const t of payload.tracks) {
-          const kind = String(t?.kind || '').toLowerCase();
-          const rawLabel = String(t?.label || '').trim();
-          if (kind === 'thumbnails' || /thumbnail|storyboard|thumbs/i.test(`${kind} ${rawLabel}`)) {
-            continue;
-          }
-          const rawFile = t?.file || t?.url || '';
-          const absSub = resolveAbsoluteAnimeEmbedUrl(rawFile);
-          if (!absSub || seenSubUrls.has(absSub)) continue;
-          seenSubUrls.add(absSub);
-          subtitles.push({
-            lang: normalizeAnimeEmbedLabel(rawLabel),
-            url: absSub,
-            referer: embedUrl,
-          });
+    const raceController = new AbortController();
+    const resolved = await Promise.any(
+      serversToTry.map(async (srvNum): Promise<AnimeEmbedResolvedStream> => {
+        const apiUrl = `${ANIMEEMBED_ORIGIN}/internal/source?session=${encodeURIComponent(session)}&server=${srvNum}`;
+        const srcRes = await fetchTextWithTimeout(
+          apiUrl,
+          {
+            'User-Agent': ANIMEEMBED_UA,
+            Accept: 'application/json, text/plain, */*',
+            Referer: embedUrl,
+            Origin: ANIMEEMBED_ORIGIN,
+          },
+          Math.min(timeoutMs, 2000),
+          raceController.signal
+        );
+        if (!srcRes.ok || !srcRes.text) {
+          throw new Error(`AnimeEmbed server ${srvNum} unavailable`);
         }
-      }
 
-      const resolved: AnimeEmbedResolvedStream = {
-        provider: 'animeembed',
-        anilistId: cleanId,
-        episodeNumber: epNum,
-        audioMode,
-        serverNum: srvNum,
-        streamUrl: absStreamUrl,
-        referer: embedUrl,
-        subtitles,
-        intro: sanitizeSkipSegment(payload?.intro),
-        outro: sanitizeSkipSegment(payload?.outro),
-        latencyMs: Date.now() - startedAt,
-      };
+        interface AnimeEmbedSourcePayload {
+          source?: string;
+          intro?: unknown;
+          outro?: unknown;
+          tracks?: Array<{ file?: string; url?: string; label?: string; kind?: string }>;
+        }
+        let payload: AnimeEmbedSourcePayload | null = null;
+        try {
+          payload = JSON.parse(srcRes.text) as AnimeEmbedSourcePayload;
+        } catch {
+          payload = null;
+        }
 
+        const absStreamUrl = payload?.source ? resolveAbsoluteAnimeEmbedUrl(payload.source) : null;
+        if (!absStreamUrl) {
+          throw new Error(`AnimeEmbed server ${srvNum} missing source`);
+        }
+
+        const subtitles: AnimeEmbedSubtitleTrack[] = [];
+        const seenSubUrls = new Set<string>();
+        if (Array.isArray(payload?.tracks)) {
+          for (const t of payload.tracks) {
+            const kind = String(t?.kind || '').toLowerCase();
+            const rawLabel = String(t?.label || '').trim();
+            if (kind === 'thumbnails' || /thumbnail|storyboard|thumbs/i.test(`${kind} ${rawLabel}`)) {
+              continue;
+            }
+            const rawFile = t?.file || t?.url || '';
+            const absSub = resolveAbsoluteAnimeEmbedUrl(rawFile);
+            if (!absSub || seenSubUrls.has(absSub)) continue;
+            seenSubUrls.add(absSub);
+            subtitles.push({
+              lang: normalizeAnimeEmbedLabel(rawLabel),
+              url: absSub,
+              referer: embedUrl,
+            });
+          }
+        }
+
+        const streamResult: AnimeEmbedResolvedStream = {
+          provider: 'animeembed',
+          anilistId: cleanId,
+          episodeNumber: epNum,
+          audioMode,
+          serverNum: srvNum,
+          streamUrl: absStreamUrl,
+          referer: embedUrl,
+          subtitles,
+          intro: sanitizeSkipSegment(payload?.intro),
+          outro: sanitizeSkipSegment(payload?.outro),
+          latencyMs: Date.now() - startedAt,
+        };
+        raceController.abort();
+        return streamResult;
+      })
+    ).catch(() => null);
+
+    if (resolved) {
       if (streamCache.size > 250) streamCache.clear();
       streamCache.set(cacheKey, { expiresAt: Date.now() + 120_000, stream: resolved });
       return resolved;
@@ -252,6 +271,18 @@ export async function resolveAnimeEmbedStream(params: {
     return { stream: null, dubConfirmedUnavailable: false, hasSub: false, hasDub: false };
   }
 
+  const availKey = `${cleanId}:${epNum}`;
+  const cachedAvailBefore = audioAvailabilityCache.get(availKey);
+  const initialOtherMode: 'sub' | 'dub' = params.audioMode === 'sub' ? 'dub' : 'sub';
+  const concurrentOtherPromise =
+    cachedAvailBefore && cachedAvailBefore.expiresAt > Date.now()
+      ? Promise.resolve(
+          params.audioMode === 'sub' ? cachedAvailBefore.data.hasDub : cachedAvailBefore.data.hasSub
+        )
+      : extractAnimeEmbedForMode(cleanId, epNum, initialOtherMode, 3000)
+          .then((res) => Boolean(res))
+          .catch(() => false);
+
   let stream = await extractAnimeEmbedForMode(cleanId, epNum, params.audioMode);
   let dubConfirmedUnavailable = false;
 
@@ -269,27 +300,40 @@ export async function resolveAnimeEmbedStream(params: {
     };
   }
 
-  const otherMode: 'sub' | 'dub' = stream.audioMode === 'sub' ? 'dub' : 'sub';
   let otherAvailable = false;
   if (!dubConfirmedUnavailable) {
-    const availKey = `${cleanId}:${epNum}`;
     const cachedAvail = audioAvailabilityCache.get(availKey);
     if (cachedAvail && cachedAvail.expiresAt > Date.now()) {
       otherAvailable = stream.audioMode === 'sub' ? cachedAvail.data.hasDub : cachedAvail.data.hasSub;
+    } else if (stream.audioMode === params.audioMode) {
+      // Primary finished; give the concurrent other-mode probe up to 250ms to finish cleanly, else cache in background
+      otherAvailable = await Promise.race([
+        concurrentOtherPromise,
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 80)),
+      ]);
+      void concurrentOtherPromise.then((actualOther) => {
+        const finalSub = stream!.audioMode === 'sub' ? true : actualOther;
+        const finalDub = stream!.audioMode === 'dub' ? true : actualOther;
+        if (audioAvailabilityCache.size > 250) audioAvailabilityCache.clear();
+        audioAvailabilityCache.set(availKey, {
+          expiresAt: Date.now() + 180_000,
+          data: { verified: finalSub || finalDub, hasSub: finalSub, hasDub: finalDub },
+        });
+      });
     } else {
-      const probeOther = await extractAnimeEmbedForMode(cleanId, epNum, otherMode, 4000);
-      otherAvailable = Boolean(probeOther);
+      otherAvailable = false;
     }
   }
 
   const hasSub = stream.audioMode === 'sub' ? true : otherAvailable;
   const hasDub = stream.audioMode === 'dub' ? true : dubConfirmedUnavailable ? false : otherAvailable;
 
-  if (audioAvailabilityCache.size > 250) audioAvailabilityCache.clear();
-  audioAvailabilityCache.set(`${cleanId}:${epNum}`, {
-    expiresAt: Date.now() + 180_000,
-    data: { verified: hasSub || hasDub, hasSub, hasDub },
-  });
+  if (cachedAvailBefore?.expiresAt && cachedAvailBefore.expiresAt > Date.now()) {
+    audioAvailabilityCache.set(availKey, {
+      expiresAt: Date.now() + 180_000,
+      data: { verified: hasSub || hasDub, hasSub, hasDub },
+    });
+  }
 
   return {
     stream,

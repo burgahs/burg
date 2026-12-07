@@ -99,14 +99,26 @@ async function fetchJsonWithTimeout<T>(
   const safeTarget = isSafePublicHttpUrl(url);
   if (!safeTarget) return { ok: false, status: 400, data: null };
 
-  if (useWreq) {
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+  );
+  const wreqAllowed =
+    useWreq &&
+    process.env.BURG_DISABLE_WREQ !== '1' &&
+    (!isServerless || process.env.BURG_FORCE_WREQ === '1');
+
+  const deadline = Date.now() + timeoutMs;
+
+  if (wreqAllowed) {
+    const wreqTimeout = Math.min(timeoutMs, 3200);
     try {
       const wreqRes = await Promise.race([
         wreqFetch(safeTarget.href, {
           session: 'anipm',
           browser: 'chrome_149',
           os: 'windows',
-          signal: AbortSignal.timeout(timeoutMs),
+          timeoutMs: wreqTimeout,
+          signal: AbortSignal.timeout(wreqTimeout),
           ...(warmUrl
             ? {
                 warm: [
@@ -123,7 +135,7 @@ async function fetchJsonWithTimeout<T>(
           headers,
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('wreq timeout')), timeoutMs)
+          setTimeout(() => reject(new Error('wreq timeout')), wreqTimeout)
         ),
       ]);
       if (wreqRes.url && !isSafePublicHttpUrl(wreqRes.url)) {
@@ -142,8 +154,9 @@ async function fetchJsonWithTimeout<T>(
     }
   }
 
+  const remainingMs = Math.max(900, deadline - Date.now());
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), remainingMs);
   try {
     const res = await fetch(safeTarget.href, {
       method: 'GET',
@@ -182,7 +195,7 @@ async function fetchNonce(
 
   const embedUrl = `${ANIPM_ORIGIN}/embed/ani/${encodeURIComponent(cleanId)}/${episodeNumber}/${audioMode}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  const timer = setTimeout(() => controller.abort(), 3200);
   try {
     const res = await fetch(embedUrl, {
       headers: {
@@ -245,7 +258,7 @@ async function fetchPlayerMeta(
       Referer: referer,
       Origin: ANIPM_ORIGIN,
     },
-    4500
+    3200
   );
 
   if (!res.ok || !res.data || !Array.isArray(res.data.episodes)) {
@@ -385,7 +398,7 @@ async function extractAniPmForMode(
           Referer: nonceInfo!.referer,
           Origin: ANIPM_ORIGIN,
         },
-        4500
+        3200
       );
     };
 
@@ -456,7 +469,7 @@ async function extractAniPmForMode(
         Referer: safeEmbedUrl.href,
         Origin: SETTLAR_ORIGIN,
       },
-      6500,
+      4000,
       true,
       `${SETTLAR_ORIGIN}/`
     );
@@ -638,10 +651,7 @@ export async function resolveAniPmStream(params: {
   }
 
   if (!availability) {
-    const checked = await checkAniPmAudioAvailability({ anilistId: cleanId, episodeNumber: epNum });
-    if (checked.verified) {
-      availability = { sub: checked.hasSub, dub: checked.hasDub };
-    }
+    void checkAniPmAudioAvailability({ anilistId: cleanId, episodeNumber: epNum }).catch(() => {});
   }
 
   const hasSub = availability ? availability.sub : stream.audioMode === 'sub';

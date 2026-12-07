@@ -147,14 +147,15 @@ export const LiveEpisodesShelf = memo(function LiveEpisodesShelf({
                   triggerHaptic('light');
                   onSelectTitle(entry.media);
                 }}
-                className="app-card-press min-w-[114px] w-[114px] sm:min-w-[155px] sm:w-[155px] shrink-0 snap-start text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521] rounded-xl"
+                className="app-card-press card-optimize min-w-[114px] w-[114px] sm:min-w-[155px] sm:w-[155px] shrink-0 snap-start text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-[#f47521] rounded-xl"
               >
                 <div className="relative h-[164px] sm:h-[220px] rounded-xl overflow-hidden bg-[#141519] border border-zinc-800/70">
                   <MediaImage
                     src={entry.media.poster}
                     alt={entry.media.title}
                     fallbackTitle={entry.media.title}
-                    className="w-full h-full object-cover transition-transform duration-200 md:group-hover:scale-105"
+                    eager
+                    className="w-full h-full object-cover transition-transform duration-150 md:group-hover:scale-105"
                   />
                   {showLiveBadges && (
                     <span

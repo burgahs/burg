@@ -8,7 +8,7 @@
  * @typedef {{ quality: '1080p' | '720p' | '480p' | '360p'; url: string; lang?: string; audio?: string; label?: string; isHindiDub?: boolean }} StreamSource
  * @typedef {{ lang: string; url: string; source?: string }} StreamSubtitle
  * @typedef {{ id: string; subjectId?: string; label: string; langName?: string; langCode: string; isOriginal?: boolean }} StreamAudioTrack
- * @typedef {{ server: ServerId; dohProvider?: string; sources: StreamSource[]; subtitles: StreamSubtitle[]; audioTracks?: StreamAudioTrack[]; activeAudio?: StreamAudioTrack | null; hasHindiDub?: boolean; audioModeFallback?: 'sub' | 'dub' | null }} EpisodeStreamResponse
+ * @typedef {{ server: ServerId; dohProvider?: string; sources: StreamSource[]; subtitles: StreamSubtitle[]; audioTracks?: StreamAudioTrack[]; activeAudio?: StreamAudioTrack | null; hasHindiDub?: boolean; audioModeFallback?: 'sub' | 'dub' | null; intro?: { start: number; end: number }; outro?: { start: number; end: number } }} EpisodeStreamResponse
  */
 
 import {
@@ -80,7 +80,7 @@ function assertAdminUnlocked() {
 export const SERVERS = [
   {
     id: 'reanime-server',
-    name: 'Reanime',
+    name: 'BURG Server 1',
     url: '/stream/reanime/{id}/{lang}/{episode}',
     watchRoute: '/api/watch/reanime',
     probeRoute: '/api/stream/probe/reanime',
@@ -88,7 +88,7 @@ export const SERVERS = [
   },
   {
     id: 'hianime-server',
-    name: 'HiAnime',
+    name: 'BURG Server 2',
     url: '/stream/hianime/{id}/{lang}/{episode}',
     watchRoute: '/api/watch/hianime',
     probeRoute: '/api/stream/probe/hianime',
@@ -96,16 +96,15 @@ export const SERVERS = [
   },
   {
     id: 'anipm-server',
-    name: 'AniPM',
+    name: 'BURG Server 3',
     url: '/stream/anipm/{id}/{lang}/{episode}',
     watchRoute: '/api/watch/anipm',
     probeRoute: '/api/stream/probe/anipm',
     audioRoute: '/api/watch/audio-availability/anipm',
-    fallbackEmbedUrl: 'https://ani.pm/embed/ani/{id}/{episode}/{lang}',
   },
   {
     id: 'animeembed-server',
-    name: 'AnimeEmbed',
+    name: 'BURG Server 4',
     url: '/stream/animeembed/{id}/{lang}/{episode}',
     watchRoute: '/api/watch/animeembed',
     probeRoute: '/api/stream/probe/animeembed',
@@ -113,7 +112,7 @@ export const SERVERS = [
   },
   {
     id: 'aniembed-se-server',
-    name: 'Aniembed.se',
+    name: 'BURG Server 5',
     url: '/stream/aniembedse/{id}/{lang}/{episode}',
     watchRoute: '/api/watch/aniembedse',
     probeRoute: '/api/stream/probe/aniembedse',
@@ -124,15 +123,30 @@ export const SERVERS = [
 const SERVER_ROUTE_SLUGS = {
   'reanime-server': 'reanime',
   reanime: 'reanime',
+  server1: 'reanime',
+  'server-1': 'reanime',
+  'burg server 1': 'reanime',
   'hianime-server': 'hianime',
   hianime: 'hianime',
+  server2: 'hianime',
+  'server-2': 'hianime',
+  'burg server 2': 'hianime',
   'anipm-server': 'anipm',
   anipm: 'anipm',
+  server3: 'anipm',
+  'server-3': 'anipm',
+  'burg server 3': 'anipm',
   'animeembed-server': 'animeembed',
   animeembed: 'animeembed',
+  server4: 'animeembed',
+  'server-4': 'animeembed',
+  'burg server 4': 'animeembed',
   'aniembed-se-server': 'aniembedse',
   'aniembed-se': 'aniembedse',
   aniembedse: 'aniembedse',
+  server5: 'aniembedse',
+  'server-5': 'aniembedse',
+  'burg server 5': 'aniembedse',
 };
 
 /**
@@ -144,11 +158,11 @@ export function getServerRouteSlug(serverId) {
   const clean = String(serverId || '').trim().toLowerCase();
   if (!clean) return '';
   if (SERVER_ROUTE_SLUGS[clean]) return SERVER_ROUTE_SLUGS[clean];
-  if (clean.includes('hianime')) return 'hianime';
-  if (clean.includes('reanime')) return 'reanime';
-  if (clean.includes('anipm')) return 'anipm';
-  if (clean.includes('animeembed')) return 'animeembed';
-  if (clean.includes('aniembed')) return 'aniembedse';
+  if (clean.includes('hianime') || clean.includes('server 2')) return 'hianime';
+  if (clean.includes('reanime') || clean.includes('server 1')) return 'reanime';
+  if (clean.includes('anipm') || clean.includes('server 3')) return 'anipm';
+  if (clean.includes('animeembed') || clean.includes('server 4')) return 'animeembed';
+  if (clean.includes('aniembed') || clean.includes('server 5')) return 'aniembedse';
   return '';
 }
 
@@ -430,9 +444,19 @@ export function getCustomLinks() {
       );
       return normalizeCustomLinksList(INITIAL_CUSTOM_LINKS);
     }
-    if (!raw) return [];
+    if (!raw || !raw.trim()) {
+      const removed = getRemovedPresetIds();
+      const restored = INITIAL_CUSTOM_LINKS.filter((p) => !removed.has(p.id));
+      window.localStorage.setItem(STORAGE_SERVER_KEYS.myLinks, JSON.stringify(restored));
+      return normalizeCustomLinksList(restored);
+    }
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      const removed = getRemovedPresetIds();
+      const restored = INITIAL_CUSTOM_LINKS.filter((p) => !removed.has(p.id));
+      window.localStorage.setItem(STORAGE_SERVER_KEYS.myLinks, JSON.stringify(restored));
+      return normalizeCustomLinksList(restored);
+    }
 
     const sanitizedParsed = parsed.filter((item) => !isRemovedLegacyServer(item));
     let mutated = sanitizedParsed.length !== parsed.length;
@@ -463,6 +487,15 @@ export function getCustomLinks() {
       }
     }
 
+    // Safety heal: if storage only contained legacy servers or ended up empty unintentionally, restore built-ins unless explicitly removed
+    if (nextList.length === 0 && (removedPresets.size === 0 || (parsed.length > 0 && sanitizedParsed.length === 0))) {
+      nextList = INITIAL_CUSTOM_LINKS.filter((p) => !removedPresets.has(p.id));
+      if (nextList.length === 0) {
+        nextList = [...INITIAL_CUSTOM_LINKS];
+      }
+      mutated = true;
+    }
+
     if (mutated) {
       window.localStorage.setItem(STORAGE_SERVER_KEYS.myLinks, JSON.stringify(nextList));
       if (addedPresetIds.length > 0) {
@@ -486,7 +519,14 @@ export function getCustomLinks() {
 
     return normalizeCustomLinksList(nextList);
   } catch {
-    return [];
+    const removed = getRemovedPresetIds();
+    const fallback = INITIAL_CUSTOM_LINKS.filter((p) => !removed.has(p.id));
+    try {
+      window.localStorage.setItem(STORAGE_SERVER_KEYS.myLinks, JSON.stringify(fallback));
+    } catch {
+      // Ignore storage write errors
+    }
+    return normalizeCustomLinksList(fallback);
   }
 }
 
@@ -835,9 +875,14 @@ function syncServersEnabledFlag(enabledIds) {
  */
 export function normalizeServerId(value) {
   if (servers.length === 0) return '';
-  const target = value !== null && value !== undefined ? String(value) : '';
+  const target = value !== null && value !== undefined ? String(value).trim() : '';
   if (target && servers.some((s) => s.id === target)) {
     return target;
+  }
+  const slug = getServerRouteSlug(target);
+  if (slug) {
+    const bySlug = servers.find((s) => getServerRouteSlug(s.id) === slug);
+    if (bySlug) return bySlug.id;
   }
   return servers[0]?.id ?? '';
 }
@@ -1199,10 +1244,28 @@ export function getOrderedEnabledServers(preferredServerMode) {
   }
 
   if (preferredServerMode === 'Backup Mirror') {
+    const nowMirror = Date.now();
     return [...list].sort((a, b) => {
-      const aMirror = /backup|mirror|aniembed/i.test(`${a.id} ${a.name}`) ? 1 : 0;
-      const bMirror = /backup|mirror|aniembed/i.test(`${b.id} ${b.name}`) ? 1 : 0;
-      return bMirror - aMirror;
+      const aHealth = clientServerHealth.get(a.id);
+      const bHealth = clientServerHealth.get(b.id);
+      const aFailed = aHealth && aHealth.failUntil > nowMirror ? 1 : 0;
+      const bFailed = bHealth && bHealth.failUntil > nowMirror ? 1 : 0;
+      if (aFailed !== bFailed) return aFailed - bFailed;
+
+      const aMirror = /anipm|animeembed|aniembed|backup|mirror|server\s*[345]/i.test(
+        `${a.id} ${a.name}`
+      )
+        ? 1
+        : 0;
+      const bMirror = /anipm|animeembed|aniembed|backup|mirror|server\s*[345]/i.test(
+        `${b.id} ${b.name}`
+      )
+        ? 1
+        : 0;
+      if (aMirror !== bMirror) return bMirror - aMirror;
+      const aDirect = isDirectNativeServer(a) ? 1 : 0;
+      const bDirect = isDirectNativeServer(b) ? 1 : 0;
+      return bDirect - aDirect;
     });
   }
 
@@ -1219,9 +1282,15 @@ export function getOrderedEnabledServers(preferredServerMode) {
     if (aDirect !== bDirect) return bDirect - aDirect;
 
     if (preferredServerMode === 'Primary (AniList CDN)') {
-      const aPrimary = /reanime|primary|server1/i.test(a.id) ? 1 : 0;
-      const bPrimary = /reanime|primary|server1/i.test(b.id) ? 1 : 0;
+      const aPrimary = /reanime|primary|server\s*1/i.test(`${a.id} ${a.name}`) ? 1 : 0;
+      const bPrimary = /reanime|primary|server\s*1/i.test(`${b.id} ${b.name}`) ? 1 : 0;
       if (aPrimary !== bPrimary) return bPrimary - aPrimary;
+    }
+
+    if (preferredServerMode === 'Fast Edge') {
+      const aMs = aHealth?.avgMs ?? 1200;
+      const bMs = bHealth?.avgMs ?? 1200;
+      if (Math.abs(aMs - bMs) > 180) return aMs - bMs;
     }
 
     const aFast = a.tag === 'Fast' ? 1 : 0;
@@ -1295,12 +1364,39 @@ function normalizeStreamPayload(data, targetId, doh) {
   const normalizedSubtitles = Array.isArray(data?.subtitles)
     ? data.subtitles
         .filter((s) => s && typeof s.url === 'string' && s.url.trim().length > 0)
-        .map((s) => ({
-          lang: String(s.lang || s.label || s.language || 'English'),
-          url: String(s.url),
-          ...(typeof s.source === 'string' && s.source ? { source: s.source } : {}),
-        }))
+        .map((s) => {
+          const rawSource = typeof s.source === 'string' ? s.source.trim() : '';
+          const cleanSource =
+            !rawSource || rawSource.toLowerCase() === 'opensubtitles'
+              ? rawSource
+              : 'BURG';
+          return {
+            lang: String(s.lang || s.label || s.language || 'English'),
+            url: String(s.url),
+            ...(cleanSource ? { source: cleanSource } : {}),
+          };
+        })
     : [];
+
+  const rawIntro = data?.intro ?? data?.data?.intro;
+  const intro =
+    rawIntro &&
+    typeof rawIntro === 'object' &&
+    Number.isFinite(Number(rawIntro.start)) &&
+    Number.isFinite(Number(rawIntro.end)) &&
+    Number(rawIntro.end) > Number(rawIntro.start)
+      ? { start: Number(rawIntro.start), end: Number(rawIntro.end) }
+      : undefined;
+
+  const rawOutro = data?.outro ?? data?.data?.outro;
+  const outro =
+    rawOutro &&
+    typeof rawOutro === 'object' &&
+    Number.isFinite(Number(rawOutro.start)) &&
+    Number.isFinite(Number(rawOutro.end)) &&
+    Number(rawOutro.end) > Number(rawOutro.start)
+      ? { start: Number(rawOutro.start), end: Number(rawOutro.end) }
+      : undefined;
 
   return {
     server: data?.server || targetId,
@@ -1311,6 +1407,8 @@ function normalizeStreamPayload(data, targetId, doh) {
     ...(data?.activeAudio ? { activeAudio: data.activeAudio } : {}),
     ...(typeof data?.hasHindiDub === 'boolean' ? { hasHindiDub: data.hasHindiDub } : {}),
     ...(data?.audioModeFallback ? { audioModeFallback: data.audioModeFallback } : {}),
+    ...(intro ? { intro } : {}),
+    ...(outro ? { outro } : {}),
   };
 }
 
@@ -1658,19 +1756,22 @@ export function isAnimeEmbedServer(serverOrId, streamUrl) {
  * @returns {boolean}
  */
 export function isAniembedSeServer(serverOrId, streamUrl) {
-  if (typeof streamUrl === 'string' && /aniembed\.se/i.test(streamUrl)) {
+  if (typeof streamUrl === 'string' && /aniembed\.se|\/stream\/aniembedse\b/i.test(streamUrl)) {
     return true;
   }
   if (!serverOrId) return false;
   if (typeof serverOrId === 'string') {
-    return /aniembed/i.test(serverOrId);
+    return /aniembed[-.]?se|aniembedse/i.test(serverOrId);
   }
-  const idMatch = typeof serverOrId.id === 'string' && /aniembed/i.test(serverOrId.id);
-  const nameMatch = typeof serverOrId.name === 'string' && /aniembed/i.test(serverOrId.name);
+  const idMatch =
+    typeof serverOrId.id === 'string' && /aniembed[-.]?se|aniembedse/i.test(serverOrId.id);
+  const nameMatch =
+    typeof serverOrId.name === 'string' && /aniembed[-.]?se|aniembedse/i.test(serverOrId.name);
   const linkMatch =
-    typeof serverOrId.link === 'string' && /aniembed\.se/i.test(serverOrId.link);
+    typeof serverOrId.link === 'string' && /aniembed\.se|\/stream\/aniembedse\b/i.test(serverOrId.link);
   const videoMatch =
-    typeof serverOrId.videoUrl === 'string' && /aniembed\.se/i.test(serverOrId.videoUrl);
+    typeof serverOrId.videoUrl === 'string' &&
+    /aniembed\.se|\/stream\/aniembedse\b/i.test(serverOrId.videoUrl);
   return Boolean(idMatch || nameMatch || linkMatch || videoMatch);
 }
 
@@ -1828,18 +1929,12 @@ export async function getEpisodeVideo(
 
   // Direct link for explicit admin-added custom links (`my_links`) or external /servers `videoUrl`
   const rawDirectUrl = serverRecord.link || serverRecord.videoUrl;
-  const isReanimeRouteServer =
-    /reanime/i.test(targetId) ||
-    /\/stream\/reanime\b/i.test(String(rawDirectUrl || '')) ||
-    /^reanime$/i.test(String(serverRecord.name || '').trim());
-  const isHiAnimeRouteServer = isHiAnimeServer(serverRecord, rawDirectUrl);
-  const isAniPmRouteServer = isAniPmServer(serverRecord, rawDirectUrl);
-  const isAnimeEmbedRouteServer =
-    targetId === 'animeembed-server' ||
-    /\/stream\/animeembed\b/i.test(String(rawDirectUrl || ''));
-  const isAniembedSeRouteServer =
-    targetId === 'aniembed-se-server' ||
-    /\/stream\/aniembedse\b/i.test(String(rawDirectUrl || ''));
+  const routeSlug = getServerRouteSlug(targetId) || getServerRouteSlug(rawDirectUrl) || getServerRouteSlug(serverRecord.name);
+  const isReanimeRouteServer = routeSlug === 'reanime';
+  const isHiAnimeRouteServer = routeSlug === 'hianime' || isHiAnimeServer(serverRecord, rawDirectUrl);
+  const isAniPmRouteServer = routeSlug === 'anipm' || isAniPmServer(serverRecord, rawDirectUrl);
+  const isAnimeEmbedRouteServer = routeSlug === 'animeembed';
+  const isAniembedSeRouteServer = routeSlug === 'aniembedse';
 
   if (
     rawDirectUrl &&
@@ -1948,7 +2043,7 @@ export async function getEpisodeVideo(
           const nativeController = new AbortController();
           const timeoutId =
             typeof window !== 'undefined'
-              ? window.setTimeout(() => nativeController.abort(), 11500)
+              ? window.setTimeout(() => nativeController.abort(), 18000)
               : null;
           try {
             const nativeRes = await fetch(nativeWatchUrl, {
@@ -2041,6 +2136,7 @@ export async function getEpisodeVideo(
 
     if (
       rawDirectUrl &&
+      !isBuiltInPresetServer &&
       !isHiAnimeRouteServer &&
       !isAniPmRouteServer &&
       !isReanimeRouteServer &&
@@ -2062,60 +2158,6 @@ export async function getEpisodeVideo(
         sources: [{ quality: mappedQuality, url: fallbackEmbedUrl }],
         subtitles: [],
       };
-    }
-
-    if (/** @type {any} */ (lastWatchError)?.isStaticNoBackend && /^\d+$/.test(resolvedAniListId)) {
-      if (isAniPmRouteServer) {
-        const pmStaticUrl = resolveCustomEmbedUrl(
-          `https://ani.pm/embed/ani/${resolvedAniListId}/${episodeNumber}/${audioLang}`,
-          serverRecord,
-          resolvedAniListId,
-          episodeNumber,
-          audioLang,
-          startSeconds,
-          playbackOptions
-        );
-        return {
-          server: serverRecord.id,
-          dohProvider: doh,
-          sources: [{ quality: mappedQuality, url: pmStaticUrl }],
-          subtitles: [],
-        };
-      }
-      if (isAnimeEmbedRouteServer) {
-        const aeStaticUrl = resolveCustomEmbedUrl(
-          `https://animeembed.com/embed/ani/${resolvedAniListId}/${episodeNumber}`,
-          serverRecord,
-          resolvedAniListId,
-          episodeNumber,
-          audioLang,
-          startSeconds,
-          playbackOptions
-        );
-        return {
-          server: serverRecord.id,
-          dohProvider: doh,
-          sources: [{ quality: mappedQuality, url: aeStaticUrl }],
-          subtitles: [],
-        };
-      }
-      if (isAniembedSeRouteServer) {
-        const seStaticUrl = resolveCustomEmbedUrl(
-          `https://aniembed.se/e/${resolvedAniListId}/${episodeNumber}`,
-          serverRecord,
-          resolvedAniListId,
-          episodeNumber,
-          audioLang,
-          startSeconds,
-          playbackOptions
-        );
-        return {
-          server: serverRecord.id,
-          dohProvider: doh,
-          sources: [{ quality: mappedQuality, url: seStaticUrl }],
-          subtitles: [],
-        };
-      }
     }
   }
 
@@ -2204,29 +2246,24 @@ export async function prewarmEpisodeStream(
     const topServer = ordered[0];
     const topId = topServer?.id || 'auto';
     const rawDirectUrl = topServer?.link || topServer?.videoUrl;
-    const isReanimeRoute =
-      /reanime/i.test(topId) ||
-      /\/stream\/reanime\b/i.test(String(rawDirectUrl || '')) ||
-      /^reanime$/i.test(String(topServer?.name || '').trim());
-    const isHiAnimeRoute = isHiAnimeServer(topServer, rawDirectUrl);
-    const isAniPmRoute = isAniPmServer(topServer, rawDirectUrl);
-    const isAnimeEmbedRoute =
-      topId === 'animeembed-server' || /\/stream\/animeembed\b/i.test(String(rawDirectUrl || ''));
-    const isAniembedSeRoute =
-      topId === 'aniembed-se-server' || /\/stream\/aniembedse\b/i.test(String(rawDirectUrl || ''));
-    const watchServerKey = isHiAnimeRoute
-      ? 'hianime-server'
-      : isAniPmRoute
-        ? 'anipm-server'
-        : isAnimeEmbedRoute
-          ? 'animeembed-server'
-          : isAniembedSeRoute
-            ? 'aniembed-se-server'
-            : isReanimeRoute
-              ? 'reanime-server'
-              : topServer
-                ? topId
-                : 'auto';
+    const topSlug =
+      getServerRouteSlug(topId) ||
+      getServerRouteSlug(rawDirectUrl) ||
+      getServerRouteSlug(topServer?.name);
+    const watchServerKey =
+      topSlug === 'hianime'
+        ? 'hianime-server'
+        : topSlug === 'anipm'
+          ? 'anipm-server'
+          : topSlug === 'animeembed'
+            ? 'animeembed-server'
+            : topSlug === 'aniembedse'
+              ? 'aniembed-se-server'
+              : topSlug === 'reanime'
+                ? 'reanime-server'
+                : topServer
+                  ? topId
+                  : 'auto';
 
     const doh = getDnsOverHttpsProvider();
     const prefQuality = String(playbackOptions?.preferredQuality || '1080p');

@@ -12,7 +12,7 @@ var H = { "User-Agent": UA5, Accept: "application/json, */*" };
 async function searchReanime(query, genre = null) {
   const params = new URLSearchParams({ q: query, limit: 10 });
   if (genre) params.set("genre", genre);
-  const data = await fetch(`${BASE}/api/v1/search?${params}`, { headers: H, signal: AbortSignal.timeout(4000) }).then(async (r) => {
+  const data = await fetch(`${BASE}/api/v1/search?${params}`, { headers: H, signal: AbortSignal.timeout(3000) }).then(async (r) => {
     const _raw = await r.text();
     if (!r.ok) { const _e = new Error(`reanime search ${r.status}`); _e.rawBody = _raw; throw _e; }
     try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
@@ -30,7 +30,7 @@ function reportsNoEpisodes(candidate) {
 }
 __name(reportsNoEpisodes, "reportsNoEpisodes");
 async function fetchAnimeDetail(animeId) {
-  const res = await fetch(`${BASE}/api/v1/anime/${animeId}`, { headers: H, signal: AbortSignal.timeout(4000) });
+  const res = await fetch(`${BASE}/api/v1/anime/${animeId}`, { headers: H, signal: AbortSignal.timeout(3000) });
   if (!res.ok) return null;
   return res.json().catch(() => null);
 }
@@ -53,7 +53,7 @@ async function resolveSeries(anilistId, ctx = {}) {
 
   const media = ctx.media ?? await getMedia(anilistId);
   const malId = media?.idMal ?? null;
-  const queries = buildTitleSearchQueries(buildTitles(media, ctx.anizip), 8);
+  const queries = buildTitleSearchQueries(buildTitles(media, ctx.anizip), 5);
   const searchRequests = queries.map((query) => searchReanime(query));
   if (media?.genres?.includes("Hentai")) {
     searchRequests.push(...queries.map((query) => searchReanime(query, "Hentai")));
@@ -91,7 +91,7 @@ async function resolveSeries(anilistId, ctx = {}) {
   // (TMDB / MAL covers don't embed an ID we can read directly).
   const needsDetail = [...candidates.keys()].filter(
     (id) => extractAnilistIdFromCover(candidates.get(id)?.cover_image) === null
-  ).slice(0, 6);
+  ).slice(0, 4);
   const details = await Promise.all(
     needsDetail.map(async (id) => ({ id, detail: await fetchAnimeDetail(id).catch(() => null) }))
   );
@@ -147,7 +147,7 @@ async function resolveSeries(anilistId, ctx = {}) {
 }
 __name(resolveSeries, "resolveSeries");
 async function fetchEpisodesList(animeId, limit = 2000) {
-  const data = await fetch(`${BASE}/api/v1/anime/${animeId}/episodes?${new URLSearchParams({ limit })}`, { headers: H }).then(async (r) => {
+  const data = await fetch(`${BASE}/api/v1/anime/${animeId}/episodes?${new URLSearchParams({ limit })}`, { headers: H, signal: AbortSignal.timeout(3000) }).then(async (r) => {
     const _raw = await r.text();
     if (!r.ok) { const _e = new Error(`reanime episodes ${r.status}`); _e.rawBody = _raw; throw _e; }
     try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
@@ -156,7 +156,7 @@ async function fetchEpisodesList(animeId, limit = 2000) {
 }
 __name(fetchEpisodesList, "fetchEpisodesList");
 async function fetchAnizip(anilistId) {
-  return fetch(`${ANIZIP2}?anilist_id=${anilistId}`).then((r) => r.json()).catch(() => null);
+  return fetch(`${ANIZIP2}?anilist_id=${anilistId}`, { signal: AbortSignal.timeout(3500) }).then((r) => r.json()).catch(() => null);
 }
 __name(fetchAnizip, "fetchAnizip");
 function mergeEpisode(anilistId, ep, meta, audio) {
@@ -210,12 +210,12 @@ async function resolveStream3(anilistId, audio, ep) {
   const order = { "HD-2": 0, "HD-1": 1 };
   const byPrio = (arr) => arr.slice().sort((a, b) => (order[a.serverName] ?? 9) - (order[b.serverName] ?? 9));
   const [watchRes, flixRes] = await Promise.allSettled([
-    fetch(`${BASE}/api/watch/${slug}/${ep}`, { headers: H, signal: AbortSignal.timeout(4500) }).then(async (r) => {
+    fetch(`${BASE}/api/watch/${slug}/${ep}`, { headers: H, signal: AbortSignal.timeout(3200) }).then(async (r) => {
       const _raw = await r.text();
       if (!r.ok) { const _e = new Error(`watch ${r.status}`); _e.rawBody = _raw; throw _e; }
       try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
     }),
-    fetch(`${BASE}/api/flix/${anilistId}/${ep}`, { headers: H, signal: AbortSignal.timeout(4500) }).then(async (r) => {
+    fetch(`${BASE}/api/flix/${anilistId}/${ep}`, { headers: H, signal: AbortSignal.timeout(3200) }).then(async (r) => {
       const _raw = await r.text();
       if (!r.ok) { const _e = new Error(`flix ${r.status}`); _e.rawBody = _raw; throw _e; }
       try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
@@ -240,16 +240,42 @@ async function resolveStream3(anilistId, audio, ep) {
     seenServers.add(key);
     return true;
   });
-  const decrypted = await Promise.all(uniqueServers.map(async (server, index) => {
-    try {
-      const embedRes = await fetch(server.dataLink, { headers: { ...H, Referer: `${BASE}/` }, signal: AbortSignal.timeout(4500) });
-      if (!embedRes.ok) throw new Error(`Embed fetch failed: ${embedRes.status}`);
-      const stream = await extractFlixcloud(await embedRes.text(), { apiBase: FLIX, headers: H, referer: `${BASE}/` });
-      return { server, stream, index };
-    } catch (error) {
-      return { server, error: error.message, index };
-    }
-  }));
+  const targetServers = uniqueServers.slice(0, 3);
+  const decrypted = await new Promise((resolve) => {
+    const results = new Array(targetServers.length);
+    let settledCount = 0;
+    let finished = false;
+    let graceTimer = null;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(results.filter(Boolean));
+    };
+
+    targetServers.forEach((server, index) => {
+      (async () => {
+        try {
+          const embedRes = await fetch(server.dataLink, { headers: { ...H, Referer: `${BASE}/` }, signal: AbortSignal.timeout(3200) });
+          if (!embedRes.ok) throw new Error(`Embed fetch failed: ${embedRes.status}`);
+          const stream = await extractFlixcloud(await embedRes.text(), { apiBase: FLIX, headers: H, referer: `${BASE}/` });
+          return { server, stream, index };
+        } catch (error) {
+          return { server, error: error.message, index };
+        }
+      })().then((entry) => {
+        results[index] = entry;
+        settledCount += 1;
+        if (entry?.stream?.url && !graceTimer) {
+          graceTimer = setTimeout(finish, 180);
+        }
+        if (settledCount >= targetServers.length) {
+          finish();
+        }
+      });
+    });
+  });
   const streams = decrypted.filter((item) => item.stream?.url);
   if (!streams.length) {
     const error = decrypted.find((item) => item.error)?.error || "No decrypted streams";

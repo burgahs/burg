@@ -42,10 +42,13 @@ export function isEmbedVideoUrl(url?: string | null): boolean {
  * unload any active embed <iframe> so cross-origin audio stops immediately,
  * and notify active player state so nothing plays in the background.
  */
-export function stopAllVideos(): void {
+export function stopAllVideos(options?: { preservePiP?: boolean }): void {
+  const preservePiP = Boolean(options?.preservePiP);
   if (typeof document !== 'undefined') {
+    const pipEl = preservePiP ? document.pictureInPictureElement : null;
     const videos = document.querySelectorAll('video');
     videos.forEach((video) => {
+      if (pipEl && video === pipEl) return;
       try {
         video.autoplay = false;
         video.pause();
@@ -54,27 +57,29 @@ export function stopAllVideos(): void {
       }
     });
 
-    const audios = document.querySelectorAll('audio');
-    audios.forEach((audio) => {
-      try {
-        audio.autoplay = false;
-        audio.pause();
-      } catch {
-        // Ignore audio element pause restrictions
-      }
-    });
+    if (!pipEl) {
+      const audios = document.querySelectorAll('audio');
+      audios.forEach((audio) => {
+        try {
+          audio.autoplay = false;
+          audio.pause();
+        } catch {
+          // Ignore audio element pause restrictions
+        }
+      });
 
-    const embedFrames = document.querySelectorAll('iframe[data-burg-embed="true"]');
-    embedFrames.forEach((frame) => {
-      try {
-        (frame as HTMLIFrameElement).src = 'about:blank';
-      } catch {
-        // Ignore iframe teardown restrictions
-      }
-    });
+      const embedFrames = document.querySelectorAll('iframe[data-burg-embed="true"]');
+      embedFrames.forEach((frame) => {
+        try {
+          (frame as HTMLIFrameElement).src = 'about:blank';
+        } catch {
+          // Ignore iframe teardown restrictions
+        }
+      });
+    }
   }
 
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !(preservePiP && typeof document !== 'undefined' && document.pictureInPictureElement)) {
     window.dispatchEvent(new CustomEvent(STOP_ALL_VIDEOS_EVENT));
   }
 }

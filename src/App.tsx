@@ -20,6 +20,7 @@ import { AnimeRouletteModal } from '@/src/components/AnimeRouletteModal';
 import { AnimeCard, AnimeShelf } from '@/src/components/AnimeShelf';
 import { AppUpdateModal } from '@/src/components/AppUpdateModal';
 import { BottomNav } from '@/src/components/BottomNav';
+import { BrowseView } from '@/src/components/BrowseView';
 import { DetailView } from '@/src/components/DetailView';
 import { DonationModal } from '@/src/components/DonationModal';
 import { HeroCarousel } from '@/src/components/HeroCarousel';
@@ -29,6 +30,7 @@ import { MyListView } from '@/src/components/LibraryViews';
 import { LiveEpisodesShelf } from '@/src/components/LiveEpisodesShelf';
 import { MediaImage } from '@/src/components/MediaImage';
 import { MyAnimeListLoginModal } from '@/src/components/MyAnimeListLoginModal';
+import { NotificationsCenter } from '@/src/components/NotificationsCenter';
 import { OfflineIndicator, PWAInstallButton } from '@/src/components/PWAInstallButton';
 import { ProfileModal } from '@/src/components/ProfileModal';
 import { RecapModal } from '@/src/components/RecapModal';
@@ -94,6 +96,7 @@ import {
   syncEpisodeToMal,
 } from '@/src/services/mal';
 import {
+  deduplicateMediaTitles,
   resolveAnimeDetailsAnySource,
   searchAllAnimeApis,
 } from '@/src/services/search';
@@ -107,9 +110,24 @@ import {
 import { syncDonationConfigFromCloud } from '@/src/services/donation';
 import {
   applyBackupServerPrefsToStorage,
+  parseAndValidateBackup,
   type BackupRestoreMode,
   type BurgBackupPayload,
 } from '@/src/utils/backup';
+import {
+  collectDueEpisodeAlerts,
+  dispatchSystemNotification,
+  enableAndSyncWebPush,
+  ensurePushServiceWorkerRegistration,
+  readFiredNotificationKeys,
+  readNotificationInbox,
+  sendTestBackgroundPush,
+  syncExistingWebPushPrefs,
+  writeFiredNotificationKeys,
+  writeNotificationInbox,
+  type AppNotificationItem,
+  type PushSyncPreferencesPayload,
+} from '@/src/utils/notifications';
 import {
   getSuggestedTitle,
   getTitleAutoSuggestions,
@@ -118,6 +136,11 @@ import {
   type FuzzyScoredTitle,
 } from '@/src/utils/fuzzySearch';
 import { applyBurgThemeColor, DEFAULT_THEME_COLOR } from '@/src/utils/theme';
+import {
+  clearRememberedMicrophonePermission,
+  ensureMicrophoneAccess,
+  markMicrophonePermissionGranted,
+} from '@/src/utils/microphone';
 import { computeWatchlistStats } from '@/src/utils/watchlistStats';
 import {
   detectOsPlatform,
@@ -192,8 +215,8 @@ const STORAGE_KEYS = {
   malAccount: 'burg_mal_account_v1',
   localUser: 'burg_app_user_v1',
   settings: 'burg_app_settings_v1',
-  cachedCatalogue: 'burg_catalogue',
-  cachedShelves: 'burg_home_shelves_v1',
+  cachedCatalogue: 'burg_catalogue_v2',
+  cachedShelves: 'burg_home_shelves_v2',
   syncTime: 'burg_sync_time',
   scheduleItems: 'burg_schedule_cache_v1',
   scheduleSyncedAt: 'burg_schedule_synced_at_v1',
@@ -258,6 +281,15 @@ function readStorage<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+const LEGACY_FAKE_POSTER_RE =
+  /(?:hero_shinobi_eclipse|poster_pirate_voyage|poster_blade_lantern|poster_titan_wall|poster_cursed_shrine|poster_striker_stadium)/i;
+
+function scrubLegacyPoster(url?: string | null): string {
+  const clean = typeof url === 'string' ? url.trim() : '';
+  if (!clean || LEGACY_FAKE_POSTER_RE.test(clean)) return '';
+  return clean;
 }
 
 function readContinueTransferFromUrl(): {
@@ -434,6 +466,7 @@ export default function App() {
   const [homeMoodError, setHomeMoodError] = useState<string | null>(null);
   const [homeMoodSearchedQuery, setHomeMoodSearchedQuery] = useState('');
   const homeMoodAbortRef = useRef<AbortController | null>(null);
+  const [notificationsCenterOpen, setNotificationsCenterOpen] = useState(false);
   const [rouletteOpen, setRouletteOpen] = useState(false);
   const [rouletteDiceFace, setRouletteDiceFace] = useState<DiceFace>(5);
   const [isRollingDiceCta, setIsRollingDiceCta] = useState(false);
@@ -471,12 +504,16 @@ export default function App() {
   // Live AniList feed state keyed by ContentCategory (hydrated immediately from localStorage cache)
   const [aniListCache, setAniListCache] = useState<
     Partial<Record<ContentCategory, AniListHomeShelvesResult>>
-  >(() =>
-    readStorage<Partial<Record<ContentCategory, AniListHomeShelvesResult>>>(
+  >(() => {
+    const raw = readStorage<Record<string, AniListHomeShelvesResult>>(
       STORAGE_KEYS.cachedShelves,
       {}
-    )
-  );
+    );
+    const cleaned: Partial<Record<ContentCategory, AniListHomeShelvesResult>> = {};
+    if (raw?.Series) cleaned.Series = raw.Series;
+    if (raw?.Movie) cleaned.Movie = raw.Movie;
+    return cleaned;
+  });
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(() => {
     try {
       return window.localStorage.getItem(STORAGE_KEYS.syncTime);
@@ -485,7 +522,10 @@ export default function App() {
     }
   });
   const [catalogueItems, setCatalogueItems] = useState<MediaTitle[]>(() =>
-    readStorage<MediaTitle[]>(STORAGE_KEYS.cachedCatalogue, [])
+    readStorage<MediaTitle[]>(STORAGE_KEYS.cachedCatalogue, []).map((item) => ({
+      ...item,
+      category: item.category === 'Movie' ? 'Movie' : 'Series',
+    }))
   );
   const [catalogueStatus, setCatalogueStatus] = useState<{
     isLoading: boolean;
@@ -512,9 +552,21 @@ export default function App() {
   const [reloadNonce, setReloadNonce] = useState(0);
 
   // Cache any live AniList titles the user interacts with so My List persists across reloads
-  const [savedTitleLookup, setSavedTitleLookup] = useState<Record<string, MediaTitle>>(() =>
-    readStorage<Record<string, MediaTitle>>(STORAGE_KEYS.savedTitles, {})
-  );
+  const [savedTitleLookup, setSavedTitleLookup] = useState<Record<string, MediaTitle>>(() => {
+    const rawMap = readStorage<Record<string, MediaTitle>>(STORAGE_KEYS.savedTitles, {});
+    const cleaned: Record<string, MediaTitle> = {};
+    for (const [key, item] of Object.entries(rawMap)) {
+      if (!item || typeof item !== 'object') continue;
+      cleaned[key] = {
+        ...item,
+        category: item.category === 'Movie' ? 'Movie' : 'Series',
+        poster: scrubLegacyPoster(item.poster),
+        coverExtraLarge: item.coverExtraLarge ? scrubLegacyPoster(item.coverExtraLarge) || undefined : undefined,
+        backdrop: scrubLegacyPoster(item.backdrop),
+      };
+    }
+    return cleaned;
+  });
 
   const [profiles, setProfiles] = useState<ViewerProfile[]>(() =>
     readStorage<ViewerProfile[]>(STORAGE_KEYS.profiles, VIEWER_PROFILES)
@@ -549,7 +601,10 @@ export default function App() {
         const rawEntry = savedProfileMap[prof.id];
         next[prof.id] = {
           continueWatching: Array.isArray(rawEntry?.continueWatching)
-            ? rawEntry.continueWatching.slice(0, 10)
+            ? rawEntry.continueWatching.slice(0, 10).map((cw) => ({
+                ...cw,
+                poster: scrubLegacyPoster(cw.poster),
+              }))
             : [],
           watchedEpisodeIds: Array.isArray(rawEntry?.watchedEpisodeIds)
             ? rawEntry.watchedEpisodeIds
@@ -560,7 +615,7 @@ export default function App() {
       if (transfer?.item) {
         const cur = next[initialPid] ?? { ...EMPTY_PROFILE_DATA };
         const deduped = [
-          transfer.item,
+          { ...transfer.item, poster: scrubLegacyPoster(transfer.item.poster) },
           ...cur.continueWatching.filter((c) => c.titleId !== transfer.item.titleId),
         ].slice(0, 10);
         next[initialPid] = { ...cur, continueWatching: deduped };
@@ -583,11 +638,17 @@ export default function App() {
         : INITIAL_CONTINUE_WATCHING;
     const uniqueContinue = new Map<string, ContinueWatchingItem>();
     if (transfer?.item) {
-      uniqueContinue.set(transfer.item.titleId, transfer.item);
+      uniqueContinue.set(transfer.item.titleId, {
+        ...transfer.item,
+        poster: scrubLegacyPoster(transfer.item.poster),
+      });
     }
     for (const item of storedContinue) {
       if (!uniqueContinue.has(item.titleId)) {
-        uniqueContinue.set(item.titleId, item);
+        uniqueContinue.set(item.titleId, {
+          ...item,
+          poster: scrubLegacyPoster(item.poster),
+        });
       }
     }
 
@@ -654,7 +715,24 @@ export default function App() {
     });
   }, []);
 
-  const alertedLiveEpKeysRef = useRef<Set<string>>(new Set());
+  const alertedLiveEpKeysRef = useRef<Set<string>>(new Set(readFiredNotificationKeys()));
+  const [notificationInbox, setNotificationInbox] = useState<AppNotificationItem[]>(() =>
+    readNotificationInbox()
+  );
+  const selectedTitleRef = useRef<MediaTitle | null>(null);
+  const detailReturnStackRef = useRef<
+    Array<{
+      scrollY: number;
+      shelfScrollLefts: Record<string, number>;
+      previousTitle: MediaTitle | null;
+    }>
+  >([]);
+  const pendingScrollRestoreRef = useRef<{
+    scrollY: number;
+    shelfScrollLefts: Record<string, number>;
+  } | null>(null);
+  const playerReturnScrollYRef = useRef<number | null>(null);
+  const handleCloseDetailBackRef = useRef<() => void>(() => {});
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -718,10 +796,27 @@ export default function App() {
             rawRatio === 'Normal'
           ? rawRatio
           : 'Normal';
+    const rawBuffer: string | undefined = stored.bufferSize;
+    const normalizedBuffer: AppSettings['bufferSize'] =
+      rawBuffer === 'Small'
+        ? '10s'
+        : rawBuffer === 'Medium'
+          ? '20s'
+          : rawBuffer === 'Large'
+            ? '60s'
+            : rawBuffer === '5s' ||
+                rawBuffer === '10s' ||
+                rawBuffer === '20s' ||
+                rawBuffer === '30s' ||
+                rawBuffer === '60s' ||
+                rawBuffer === 'Automatic'
+              ? rawBuffer
+              : 'Automatic';
     return {
       ...DEFAULT_APP_SETTINGS,
       ...stored,
       defaultScreenSize: normalizedRatio,
+      bufferSize: normalizedBuffer,
     };
   });
   const [aniListLoginOpen, setAniListLoginOpen] = useState<boolean>(false);
@@ -807,6 +902,7 @@ export default function App() {
     playerOpen: false,
     recapOpen: false,
     rouletteOpen: false,
+    notificationsCenterOpen: false,
     seeAllOpen: false,
     searchOpen: false,
     aniListLoginOpen: false,
@@ -820,6 +916,7 @@ export default function App() {
     playerOpen: Boolean(playerState),
     recapOpen: Boolean(recapTarget),
     rouletteOpen,
+    notificationsCenterOpen,
     seeAllOpen: Boolean(seeAllSection),
     searchOpen,
     aniListLoginOpen,
@@ -829,6 +926,7 @@ export default function App() {
     selectedTitleOpen: Boolean(selectedTitle),
     activeNav,
   };
+  selectedTitleRef.current = selectedTitle;
 
   const historyGuardActiveRef = useRef(false);
   const suppressNextPopStateRef = useRef(false);
@@ -837,6 +935,7 @@ export default function App() {
     (activeNav !== 'home' ? 1 : 0) +
     (selectedTitle ? 1 : 0) +
     (searchOpen ? 1 : 0) +
+    (notificationsCenterOpen ? 1 : 0) +
     (seeAllSection ? 1 : 0) +
     (profileOpen ? 1 : 0) +
     (donationModalOpen ? 1 : 0) +
@@ -874,6 +973,21 @@ export default function App() {
         }
         stopAllVideos();
         setPlayerState(null);
+        if (!cur.selectedTitleOpen && playerReturnScrollYRef.current !== null) {
+          const returnY = playerReturnScrollYRef.current;
+          playerReturnScrollYRef.current = null;
+          window.requestAnimationFrame(() => {
+            window.scrollTo({ top: returnY, behavior: 'auto' });
+          });
+        }
+        return true;
+      }
+      if (cur.selectedTitleOpen) {
+        handleCloseDetailBackRef.current();
+        return true;
+      }
+      if (cur.notificationsCenterOpen) {
+        setNotificationsCenterOpen(false);
         return true;
       }
       if (cur.seeAllOpen) {
@@ -898,11 +1012,6 @@ export default function App() {
       }
       if (cur.donationModalOpen) {
         setDonationModalOpen(false);
-        return true;
-      }
-      if (cur.selectedTitleOpen) {
-        stopAllVideos();
-        setSelectedTitle(null);
         return true;
       }
       if (cur.activeNav !== 'home') {
@@ -948,6 +1057,9 @@ export default function App() {
       onBack: () => stepBackTopmostLayer(false),
       onHome: () => {
         stopAllVideos();
+        detailReturnStackRef.current = [];
+        pendingScrollRestoreRef.current = null;
+        playerReturnScrollYRef.current = null;
         setPlayerState(null);
         setSeeAllSection(null);
         setSearchOpen(false);
@@ -965,6 +1077,9 @@ export default function App() {
       },
       onGuide: () => {
         stopAllVideos();
+        detailReturnStackRef.current = [];
+        pendingScrollRestoreRef.current = null;
+        playerReturnScrollYRef.current = null;
         setPlayerState(null);
         setSeeAllSection(null);
         setSearchOpen(false);
@@ -979,6 +1094,9 @@ export default function App() {
       onColorKey: (color) => {
         if (color === 'red') {
           stopAllVideos();
+          detailReturnStackRef.current = [];
+          pendingScrollRestoreRef.current = null;
+          playerReturnScrollYRef.current = null;
           setPlayerState(null);
           setSelectedTitle(null);
           setSearchOpen(false);
@@ -988,6 +1106,9 @@ export default function App() {
           setSearchOpen(true);
         } else if (color === 'yellow') {
           stopAllVideos();
+          detailReturnStackRef.current = [];
+          pendingScrollRestoreRef.current = null;
+          playerReturnScrollYRef.current = null;
           setSelectedTitle(null);
           setSearchOpen(false);
           setActiveNav('mylist');
@@ -1004,7 +1125,7 @@ export default function App() {
   useEffect(() => {
     const allowDesktopNav = appSettings.windowsKeyboardShortcuts !== false;
     const onGlobalTvKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (allowDesktopNav && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen(true);
         return;
@@ -1652,7 +1773,7 @@ export default function App() {
           if ((err as Error).name === 'AbortError') return;
           setCatalogueStatus((prev) => ({ ...prev, isLoading: false }));
         });
-    }, 650);
+    }, 40);
 
     return () => {
       window.clearTimeout(startTimer);
@@ -1691,36 +1812,41 @@ export default function App() {
     };
   }, [liveNonce, reloadNonce]);
 
-  // Combined catalog lookup across live AniList feeds, synced AniList/MAL lists, airing schedule, 500-title catalogue, live worldwide results, and persisted saved titles
+  // Combined catalog lookup across live AniList feeds, 500-title catalogue, airing schedule, synced AniList/MAL lists, live worldwide results, and persisted saved titles
   const allCatalogTitles = useMemo(() => {
-    const map = new Map<string, MediaTitle>();
-    for (const item of Object.values(savedTitleLookup)) map.set(item.id, item);
-    for (const entry of aniListEntries) {
-      if (!map.has(entry.media.id)) map.set(entry.media.id, entry.media);
-    }
-    for (const entry of malEntries) {
-      if (!map.has(entry.media.id)) map.set(entry.media.id, entry.media);
-    }
+    const combined: MediaTitle[] = [];
     for (const feed of Object.values(aniListCache)) {
       if (!feed) continue;
-      for (const item of feed.trending) map.set(item.id, item);
-      for (const item of feed.popular) map.set(item.id, item);
-      for (const item of feed.top) map.set(item.id, item);
-      for (const item of feed.action) map.set(item.id, item);
-    }
-    for (const entry of liveEpisodes) {
-      if (!map.has(entry.media.id)) map.set(entry.media.id, entry.media);
-    }
-    for (const sched of scheduleItems) {
-      if (!map.has(sched.media.id)) map.set(sched.media.id, sched.media);
+      combined.push(
+        ...feed.trending,
+        ...(Array.isArray(feed.recentlyAdded) ? feed.recentlyAdded : []),
+        ...feed.popular,
+        ...feed.top,
+        ...feed.action
+      );
     }
     for (const item of catalogueItems) {
-      if (!map.has(item.id)) map.set(item.id, item);
+      combined.push(item);
+    }
+    for (const entry of liveEpisodes) {
+      combined.push(entry.media);
+    }
+    for (const sched of scheduleItems) {
+      combined.push(sched.media);
+    }
+    for (const entry of aniListEntries) {
+      combined.push(entry.media);
+    }
+    for (const entry of malEntries) {
+      combined.push(entry.media);
+    }
+    for (const item of Object.values(savedTitleLookup)) {
+      combined.push(item);
     }
     for (const item of inlineLiveResults ?? []) {
-      if (!map.has(item.id)) map.set(item.id, item);
+      combined.push(item);
     }
-    return Array.from(map.values());
+    return deduplicateMediaTitles(combined, false);
   }, [
     aniListEntries,
     malEntries,
@@ -1761,14 +1887,14 @@ export default function App() {
     return () => window.removeEventListener('online', syncPublicConfigs);
   }, []);
 
-  // Automatic launch update check (respects Skip for Now unless forceUpdate is enabled)
+  // Automatic launch update check (respects Skip for Now unless forceUpdate is enabled; ignores routine web SW refreshes)
   useEffect(() => {
     if (showSplash || launchUpdateCheckedRef.current) return;
     launchUpdateCheckedRef.current = true;
     const timer = window.setTimeout(() => {
-      void checkForAppUpdates({ respectSkipped: true })
+      void checkForAppUpdates({ respectSkipped: true, silent: true })
         .then((res) => {
-          if (res.hasUpdate && !res.isSkipped) {
+          if (res.hasUpdate && !res.isSkipped && res.updateSource === 'release') {
             setActiveUpdatePrompt(res);
           }
         })
@@ -2018,8 +2144,11 @@ export default function App() {
         target?.tagName === 'INPUT' ||
         target?.tagName === 'TEXTAREA' ||
         target?.isContentEditable;
-      const isSlash = e.key === '/' && !isInput;
-      const isModK = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+      const isSlash = e.key === '/' && !isInput && appSettings.windowsKeyboardShortcuts !== false;
+      const isModK =
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === 'k' &&
+        appSettings.windowsKeyboardShortcuts !== false;
       if ((isSlash || isModK) && !searchOpen && !playerState) {
         e.preventDefault();
         stopAllVideos();
@@ -2028,7 +2157,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen, playerState]);
+  }, [searchOpen, playerState, appSettings.windowsKeyboardShortcuts]);
 
   // Global guard: step back one topmost layer on hardware/browser Back (popstate) and stop video playback when hidden
   useEffect(() => {
@@ -2044,9 +2173,17 @@ export default function App() {
       }
     };
 
+    const handleBackgroundHide = () => {
+      const preservePiP = Boolean(appSettings.miniPlayerEnabled);
+      if (!preservePiP && typeof document !== 'undefined' && document.pictureInPictureElement) {
+        void document.exitPictureInPicture?.().catch(() => {});
+      }
+      stopAllVideos({ preservePiP });
+    };
+
     const onVisibilityChange = () => {
       if (document.hidden) {
-        stopAllVideos();
+        handleBackgroundHide();
       }
     };
 
@@ -2054,7 +2191,7 @@ export default function App() {
       // Touching inside a cross-origin embed <iframe> fires window.blur; never blank embed iframes here.
       window.setTimeout(() => {
         if (document.hidden) {
-          stopAllVideos();
+          handleBackgroundHide();
         }
       }, 50);
     };
@@ -2073,7 +2210,7 @@ export default function App() {
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [stepBackTopmostLayer]);
+  }, [stepBackTopmostLayer, appSettings.miniPlayerEnabled]);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -2085,35 +2222,166 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  // Notify when a tracked My List or Schedule Reminder anime has a newly aired live episode
+  useEffect(() => {
+    writeNotificationInbox(notificationInbox);
+  }, [notificationInbox]);
+
+  const unreadNotificationCount = useMemo(
+    () => notificationInbox.filter((item) => !item.read).length,
+    [notificationInbox]
+  );
+
+  // Real-time & scheduled notification engine: checks My List / synced shows AND Schedule reminders on change + every 30s
+  useEffect(() => {
+    if (!appSettings.newEpisodeAlerts && !appSettings.liveAiringReminders) {
+      return;
+    }
+
+    const trackedMediaIds = new Set<string>(myListIds);
+    for (const cw of continueWatching) trackedMediaIds.add(cw.titleId);
+    for (const entry of aniListEntries) trackedMediaIds.add(entry.media.id);
+    for (const entry of malEntries) trackedMediaIds.add(entry.media.id);
+
+    const evaluateAlerts = () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const candidates = collectDueEpisodeAlerts({
+        newEpisodeAlerts: appSettings.newEpisodeAlerts,
+        liveAiringReminders: appSettings.liveAiringReminders,
+        nowSec,
+        liveEpisodes,
+        scheduleItems,
+        trackedMediaIds,
+        scheduleReminderIds,
+        alreadyFiredKeys: alertedLiveEpKeysRef.current,
+      });
+
+      if (candidates.length === 0) return;
+
+      for (const cand of candidates) {
+        alertedLiveEpKeysRef.current.add(cand.dedupKey);
+      }
+      writeFiredNotificationKeys(alertedLiveEpKeysRef.current);
+
+      const nowMs = Date.now();
+      const newInboxItems: AppNotificationItem[] = candidates.map((cand, idx) => ({
+        id: `${cand.dedupKey}-${nowMs}-${idx}`,
+        kind: cand.kind,
+        title: cand.title,
+        body: cand.body,
+        mediaId: cand.mediaId,
+        episodeNumber: cand.episodeNumber,
+        poster: cand.poster,
+        createdAt: nowMs,
+        read: false,
+      }));
+
+      setNotificationInbox((prev) => [...newInboxItems, ...prev].slice(0, 30));
+
+      const primary = candidates[0];
+      showToast(
+        candidates.length > 1
+          ? `${primary.title} (+${candidates.length - 1} more alerts)`
+          : primary.title
+      );
+
+      for (const cand of candidates.slice(0, 3)) {
+        void dispatchSystemNotification({
+          title: cand.title,
+          body: cand.body,
+          tag: cand.dedupKey,
+          icon: cand.poster,
+          mediaId: cand.mediaId,
+        });
+      }
+    };
+
+    evaluateAlerts();
+    const pollTimer = window.setInterval(evaluateAlerts, 30000);
+    return () => window.clearInterval(pollTimer);
+  }, [
+    appSettings.newEpisodeAlerts,
+    appSettings.liveAiringReminders,
+    liveEpisodes,
+    scheduleItems,
+    myListIds,
+    continueWatching,
+    aniListEntries,
+    malEntries,
+    scheduleReminderIds,
+    showToast,
+  ]);
+
+  const pushPrefsPayload = useMemo<PushSyncPreferencesPayload>(() => {
+    const trackedIds = new Set<string>(myListIds);
+    for (const cw of continueWatching) trackedIds.add(cw.titleId);
+    for (const entry of aniListEntries) trackedIds.add(entry.media.id);
+    for (const entry of malEntries) trackedIds.add(entry.media.id);
+
+    const scheduleByKey = new Map<string, WeeklyScheduleItem>();
+    for (const s of scheduleItems) {
+      scheduleByKey.set(`${s.media.id}-${s.episodeNumber}`, s);
+    }
+
+    const mappedReminders: PushSyncPreferencesPayload['scheduleReminders'] = [];
+    for (const key of scheduleReminderIds) {
+      const matchedSched = scheduleByKey.get(key);
+      if (matchedSched) {
+        mappedReminders.push({
+          key,
+          mediaId: matchedSched.media.id,
+          title: matchedSched.media.title,
+          episodeNumber: matchedSched.episodeNumber,
+          airingAt: matchedSched.airingAt,
+          poster: matchedSched.media.poster,
+        });
+        continue;
+      }
+      const matchedLive = liveEpisodes.find(
+        (ep) => `${ep.media.id}-${ep.episodeNumber}` === key || ep.media.id === key
+      );
+      if (matchedLive) {
+        mappedReminders.push({
+          key,
+          mediaId: matchedLive.media.id,
+          title: matchedLive.media.title,
+          episodeNumber: matchedLive.episodeNumber,
+          airingAt: matchedLive.airingAt,
+          poster: matchedLive.media.poster,
+        });
+      }
+    }
+
+    return {
+      newEpisodeAlerts: appSettings.newEpisodeAlerts,
+      liveAiringReminders: appSettings.liveAiringReminders,
+      trackedMediaIds: Array.from(trackedIds).slice(0, 500),
+      scheduleReminders: mappedReminders.slice(0, 200),
+    };
+  }, [
+    appSettings.newEpisodeAlerts,
+    appSettings.liveAiringReminders,
+    myListIds,
+    continueWatching,
+    aniListEntries,
+    malEntries,
+    scheduleReminderIds,
+    scheduleItems,
+    liveEpisodes,
+  ]);
+
   useEffect(() => {
     if (
-      !appSettings.newEpisodeAlerts ||
-      liveEpisodes.length === 0 ||
-      (myListIds.length === 0 && scheduleReminderIds.length === 0)
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
     ) {
       return;
     }
-    const newlyAired = liveEpisodes.find((entry) => {
-      if (entry.timeUntilAiring > 0) return false;
-      if (
-        !myListIds.includes(entry.media.id) &&
-        !scheduleReminderIds.includes(entry.media.id)
-      ) {
-        return false;
-      }
-      const alertKey = `${entry.media.id}-${entry.episodeNumber}`;
-      return !alertedLiveEpKeysRef.current.has(alertKey);
-    });
-    if (newlyAired) {
-      alertedLiveEpKeysRef.current.add(
-        `${newlyAired.media.id}-${newlyAired.episodeNumber}`
-      );
-      showToast(
-        `New episode out: ${newlyAired.media.title} · Ep ${newlyAired.episodeNumber}`
-      );
-    }
-  }, [appSettings.newEpisodeAlerts, liveEpisodes, myListIds, scheduleReminderIds, showToast]);
+    const timer = window.setTimeout(() => {
+      void syncExistingWebPushPrefs(pushPrefsPayload);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [pushPrefsPayload]);
 
   useEffect(() => {
     try {
@@ -2406,17 +2674,24 @@ export default function App() {
       setScheduleReminderIds((prev) =>
         prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key]
       );
+      if (!exists) {
+        void enableAndSyncWebPush(pushPrefsPayload);
+        if (!appSettings.liveAiringReminders) {
+          showToast('Reminder saved — turn ON Live Airing Reminders in Settings for alerts');
+          return;
+        }
+      }
       showToast(
         exists
           ? `Reminder removed for ${item.media.title}`
           : `Reminder set for ${item.media.title} · Episode ${item.episodeNumber}`
       );
     },
-    [scheduleReminderIds, showToast]
+    [scheduleReminderIds, appSettings.liveAiringReminders, pushPrefsPayload, showToast]
   );
 
   const categoryCatalogueItems = useMemo(
-    () => catalogueItems.filter((item) => item.category === activeCategory),
+    () => catalogueItems.filter((item) => item.category === activeCategory && Boolean(item.poster)),
     [catalogueItems, activeCategory]
   );
 
@@ -2429,24 +2704,28 @@ export default function App() {
       ...actionFeedItems,
       ...categoryCatalogueItems,
     ];
-    return Array.from(new Map(combined.map((item) => [item.id, item])).values());
+    return deduplicateMediaTitles(combined, true);
   }, [trendingItems, recentlyAddedFeedItems, popularFeedItems, topPickItems, actionFeedItems, categoryCatalogueItems]);
 
   const newEpisodesItems = useMemo(() => {
-    const combined = [...liveEpisodes.map((e) => e.media), ...orderedHomePool];
-    return Array.from(new Map(combined.map((item) => [item.id, item])).values()).slice(0, 15);
+    const liveSeries = liveEpisodes
+      .map((e) => e.media)
+      .filter((m) => m.category === 'Series' && Boolean(m.poster));
+    const combined = [...liveSeries, ...orderedHomePool.filter((m) => m.category === 'Series')];
+    return deduplicateMediaTitles(combined, true).slice(0, 15);
   }, [liveEpisodes, orderedHomePool]);
 
   const recentlyAddedShelfItems = useMemo(() => {
     const fallbackNewest = [...orderedHomePool].sort((a, b) => {
-      const yDiff = (b.year || 0) - (a.year || 0);
+      const ay = a.year > 1900 ? a.year : 0;
+      const by = b.year > 1900 ? b.year : 0;
+      const yDiff = by - ay;
       if (yDiff !== 0) return yDiff;
       const numA = Number.parseInt(String(a.id).replace(/\D+/g, ''), 10) || 0;
       const numB = Number.parseInt(String(b.id).replace(/\D+/g, ''), 10) || 0;
       return numB - numA;
     });
-    const combined = [...recentlyAddedFeedItems, ...fallbackNewest];
-    return Array.from(new Map(combined.map((item) => [item.id, item])).values());
+    return deduplicateMediaTitles([...recentlyAddedFeedItems, ...fallbackNewest], true);
   }, [recentlyAddedFeedItems, orderedHomePool]);
 
   const shelfTrendingItems = useMemo(
@@ -2455,19 +2734,24 @@ export default function App() {
   );
 
   const popularSeasonItems = useMemo(() => {
-    const combined = [...popularFeedItems, ...categoryCatalogueItems];
-    return Array.from(new Map(combined.map((item) => [item.id, item])).values());
+    return deduplicateMediaTitles([...popularFeedItems, ...categoryCatalogueItems], true);
   }, [popularFeedItems, categoryCatalogueItems]);
 
   const topRatedShelfItems = useMemo(() => {
-    const combined = [...topPickItems, ...orderedHomePool];
-    const deduped = Array.from(new Map(combined.map((item) => [item.id, item])).values());
+    const poolWithMinPop = orderedHomePool.filter(
+      (item) => (item.popularity ?? 0) >= (activeCategory === 'Movie' ? 1200 : 2500)
+    );
+    const deduped = deduplicateMediaTitles(
+      [...topPickItems, ...(poolWithMinPop.length > 0 ? poolWithMinPop : orderedHomePool)],
+      true
+    );
     return deduped.sort((a, b) => {
       const ra = Number.isFinite(parseFloat(a.rating)) ? parseFloat(a.rating) : 0;
       const rb = Number.isFinite(parseFloat(b.rating)) ? parseFloat(b.rating) : 0;
-      return rb - ra;
+      if (rb !== ra) return rb - ra;
+      return (b.popularity ?? 0) - (a.popularity ?? 0);
     });
-  }, [topPickItems, orderedHomePool]);
+  }, [topPickItems, orderedHomePool, activeCategory]);
 
   const actionShelfItems = useMemo(() => {
     const combined = [
@@ -2476,17 +2760,21 @@ export default function App() {
         item.genres.some((g) => g.toLowerCase().includes('action'))
       ),
     ];
-    return Array.from(new Map(combined.map((item) => [item.id, item])).values());
+    return deduplicateMediaTitles(combined, true);
   }, [actionFeedItems, orderedHomePool]);
 
   const seeAllItems = useMemo(() => {
     if (!seeAllSection) return [];
-    if (seeAllSection === 'Live New Episodes') return liveEpisodes.map((e) => e.media);
+    if (seeAllSection === 'Live New Episodes') {
+      return deduplicateMediaTitles(
+        liveEpisodes.map((e) => e.media).filter((m) => m.category === 'Series'),
+        true
+      );
+    }
     if (seeAllSection === 'New Episodes') return orderedHomePool.slice(0, 60);
     if (seeAllSection === 'Recently Added') return recentlyAddedShelfItems.slice(0, 80);
     if (seeAllSection === 'Trending') {
-      const combined = [...trendingItems, ...orderedHomePool];
-      return Array.from(new Map(combined.map((item) => [item.id, item])).values()).slice(0, 90);
+      return deduplicateMediaTitles([...trendingItems, ...orderedHomePool], true).slice(0, 90);
     }
     if (seeAllSection === 'Popular This Season') {
       return popularSeasonItems.slice(0, 100);
@@ -2521,24 +2809,10 @@ export default function App() {
 
     // Multi-API results (AniList + MAL + Kitsu) merged with local matches & deduplicated
     if (inlineLiveResults && inlineLiveResults.length > 0) {
-      const seenIds = new Set<string>();
-      const seenMalIds = new Set<number>();
-      const seenTitles = new Set<string>();
-      const mergedItems: MediaTitle[] = [];
-
-      const pushUnique = (item: MediaTitle) => {
-        const tKey = item.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-        if (seenIds.has(item.id)) return;
-        if (item.malId && seenMalIds.has(item.malId)) return;
-        if (tKey && seenTitles.has(tKey)) return;
-        seenIds.add(item.id);
-        if (item.malId) seenMalIds.add(item.malId);
-        if (tKey) seenTitles.add(tKey);
-        mergedItems.push(item);
-      };
-
-      for (const entry of localHomeMatches) pushUnique(entry.item);
-      for (const item of inlineLiveResults) pushUnique(item);
+      const mergedItems = deduplicateMediaTitles([
+        ...inlineLiveResults,
+        ...localHomeMatches.map((entry) => entry.item),
+      ]);
 
       const genreScoped =
         selectedGenre === 'All'
@@ -2618,6 +2892,20 @@ export default function App() {
     (title: MediaTitle) => {
       stopAllVideos();
       setPlayerState(null);
+      const shelfScrollLefts: Record<string, number> = {};
+      if (typeof document !== 'undefined') {
+        document.querySelectorAll<HTMLElement>('[data-tv-row][id]').forEach((el) => {
+          if (el.id && el.scrollLeft > 0) {
+            shelfScrollLefts[el.id] = el.scrollLeft;
+          }
+        });
+      }
+      detailReturnStackRef.current.push({
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        shelfScrollLefts,
+        previousTitle: selectedTitleRef.current,
+      });
+      pendingScrollRestoreRef.current = null;
       rememberTitle(title);
       setSelectedTitle(title);
       window.scrollTo({ top: 0, behavior: 'auto' });
@@ -2634,8 +2922,93 @@ export default function App() {
     [rememberTitle]
   );
 
+  const deepLinkAnimeHandledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const animeParam = params.get('anime')?.trim();
+    if (!animeParam || deepLinkAnimeHandledRef.current === animeParam) return;
+    const found =
+      allCatalogTitles.find((t) => t.id === animeParam) ||
+      scheduleItems.find((s) => s.media.id === animeParam)?.media ||
+      liveEpisodes.find((l) => l.media.id === animeParam)?.media ||
+      savedTitleLookup[animeParam];
+    if (!found) return;
+    deepLinkAnimeHandledRef.current = animeParam;
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('anime');
+      window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    } catch {
+      // Ignore history replace errors
+    }
+    handleOpenTitle(found);
+  }, [allCatalogTitles, scheduleItems, liveEpisodes, savedTitleLookup, handleOpenTitle]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    void ensurePushServiceWorkerRegistration();
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type !== 'BURG_OPEN_NOTIFICATION') return;
+      const mediaId = String(event.data?.data?.mediaId || '').trim();
+      if (!mediaId) return;
+      const found =
+        allCatalogTitles.find((t) => t.id === mediaId) ||
+        scheduleItems.find((s) => s.media.id === mediaId)?.media ||
+        liveEpisodes.find((l) => l.media.id === mediaId)?.media ||
+        savedTitleLookup[mediaId];
+      if (found) {
+        handleOpenTitle(found);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [allCatalogTitles, scheduleItems, liveEpisodes, savedTitleLookup, handleOpenTitle]);
+
+  const handleCloseDetailBack = useCallback(() => {
+    stopAllVideos();
+    setPlayerState(null);
+    const prevEntry = detailReturnStackRef.current.pop();
+    if (prevEntry && !prevEntry.previousTitle) {
+      pendingScrollRestoreRef.current = {
+        scrollY: prevEntry.scrollY,
+        shelfScrollLefts: prevEntry.shelfScrollLefts,
+      };
+    } else {
+      pendingScrollRestoreRef.current = null;
+    }
+    setSelectedTitle(prevEntry?.previousTitle ?? null);
+  }, []);
+  handleCloseDetailBackRef.current = handleCloseDetailBack;
+
+  useEffect(() => {
+    if (selectedTitle || !pendingScrollRestoreRef.current) return;
+    const target = pendingScrollRestoreRef.current;
+    pendingScrollRestoreRef.current = null;
+    const applyRestore = () => {
+      window.scrollTo({ top: target.scrollY, behavior: 'auto' });
+      for (const [rowId, left] of Object.entries(target.shelfScrollLefts)) {
+        const rowEl = document.getElementById(rowId);
+        if (rowEl) {
+          rowEl.scrollLeft = left;
+        }
+      }
+    };
+    const rafId = window.requestAnimationFrame(applyRestore);
+    const timerId = window.setTimeout(applyRestore, 60);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [selectedTitle, activeNav]);
+
   const handleSelectNav = useCallback((nav: NavTab) => {
     stopAllVideos();
+    detailReturnStackRef.current = [];
+    pendingScrollRestoreRef.current = null;
+    playerReturnScrollYRef.current = null;
     setPlayerState(null);
     setSelectedTitle(null);
     setActiveNav(nav);
@@ -2644,9 +3017,13 @@ export default function App() {
 
   const handleGoHome = useCallback(() => {
     stopAllVideos();
+    detailReturnStackRef.current = [];
+    pendingScrollRestoreRef.current = null;
+    playerReturnScrollYRef.current = null;
     setPlayerState(null);
     setSelectedTitle(null);
     setSearchOpen(false);
+    setNotificationsCenterOpen(false);
     setProfileOpen(false);
     setDonationModalOpen(false);
     setRouletteOpen(false);
@@ -2665,7 +3042,7 @@ export default function App() {
     setHomeSuggestionsDismissed(true);
     setActiveNav('home');
     setActiveCategory('Series');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   const handleToggleMyList = useCallback(
@@ -2751,12 +3128,8 @@ export default function App() {
       }
 
       setPlayerState((prev) => {
-        if (!prev) {
-          try {
-            window.history.pushState({ burgView: 'player' }, '');
-          } catch {
-            // Ignore history restrictions
-          }
+        if (!prev && !selectedTitleRef.current && typeof window !== 'undefined') {
+          playerReturnScrollYRef.current = window.scrollY;
         }
         return {
           title,
@@ -3119,27 +3492,15 @@ export default function App() {
       return;
     }
 
-    if (navigator.mediaDevices?.getUserMedia) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
-      } catch (err) {
-        const name = (err as { name?: string })?.name || '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-          const msg = 'Microphone access denied. Enable mic permission to use voice search.';
-          setHomeMicNotice(msg);
-          showToast(msg);
-          return;
-        }
-        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-          const msg = 'No microphone found on this device.';
-          setHomeMicNotice(msg);
-          showToast(msg);
-          return;
-        }
-      }
+    const micAccess = await ensureMicrophoneAccess();
+    if (!micAccess.granted) {
+      const msg =
+        micAccess.reason === 'not-found'
+          ? 'No microphone found on this device.'
+          : 'Microphone access denied. Enable mic permission once in browser settings to use voice search.';
+      setHomeMicNotice(msg);
+      showToast(msg);
+      return;
     }
 
     stopHomeVoiceSearch(true);
@@ -3155,6 +3516,7 @@ export default function App() {
       let latestTranscript = '';
 
       recognition.onstart = () => {
+        markMicrophonePermissionGranted();
         setHomeIsListening(true);
         setHomeMicNotice('Listening... speak an anime title or mood');
       };
@@ -3189,6 +3551,7 @@ export default function App() {
       recognition.onerror = (event) => {
         const code = event?.error || 'unknown';
         if (code === 'not-allowed' || code === 'service-not-allowed') {
+          clearRememberedMicrophonePermission();
           setHomeMicNotice('Microphone access denied. Enable mic permission in browser settings.');
         } else if (code === 'no-speech') {
           setHomeMicNotice('No voice detected. Tap the mic and try again.');
@@ -3575,6 +3938,54 @@ export default function App() {
     ]
   );
 
+  // Consume ?tvPair=CODE URL link automatically on Smart TV / paired browser
+  const tvPairHandledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let code = '';
+    try {
+      const params = new URLSearchParams(window.location.search);
+      code = String(params.get('tvPair') || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 12);
+    } catch {
+      return;
+    }
+    if (!code || tvPairHandledRef.current === code) return;
+    tvPairHandledRef.current = code;
+
+    let cancelled = false;
+    fetch(`/api/tv-link/${encodeURIComponent(code)}`)
+      .then((res) => res.json().then((body) => ({ ok: res.ok, body })))
+      .then(({ ok, body }) => {
+        if (cancelled) return;
+        if (!ok || !body?.payload) {
+          showToast(body?.error || 'TV pairing code expired or not found');
+          return;
+        }
+        const parsed = parseAndValidateBackup(JSON.stringify(body.payload), appSettings);
+        handleRestoreBackup(parsed.payload, 'merge', true);
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('tvPair');
+          window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+        } catch {
+          // Ignore URL history cleanup failures
+        }
+        showToast(`Linked with device code ${code}`);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          showToast('Unable to apply TV pairing code right now');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appSettings, handleRestoreBackup, showToast]);
+
   const combinedMyListCount = useMemo(
     () =>
       new Set([
@@ -3600,12 +4011,17 @@ export default function App() {
         activeNav={activeNav}
         activeCategory={activeCategory}
         isDetailOpen={Boolean(selectedTitle)}
+        isNotificationsOpen={notificationsCenterOpen}
+        unreadNotificationCount={unreadNotificationCount}
         profile={activeProfile}
         activePlatform={activePlatform}
         hasLeftSidebar={showLeftSidebar}
         onSelectNav={handleSelectNav}
         onSelectCategory={(cat) => {
           stopAllVideos();
+          detailReturnStackRef.current = [];
+          pendingScrollRestoreRef.current = null;
+          playerReturnScrollYRef.current = null;
           setPlayerState(null);
           setSelectedTitle(null);
           setActiveNav('home');
@@ -3614,6 +4030,10 @@ export default function App() {
         onOpenSearch={() => {
           stopAllVideos();
           setSearchOpen(true);
+        }}
+        onOpenNotifications={() => {
+          stopAllVideos();
+          setNotificationsCenterOpen(true);
         }}
         onOpenProfile={() => {
           stopAllVideos();
@@ -3633,16 +4053,22 @@ export default function App() {
             activeCategory={activeCategory}
             isDetailOpen={Boolean(selectedTitle)}
             isSearchOpen={searchOpen}
+            isNotificationsOpen={notificationsCenterOpen}
             isDonationOpen={donationModalOpen}
             isTvMode={isTvMode}
             profile={activeProfile}
             myListCount={combinedMyListCount}
+            unreadNotificationCount={unreadNotificationCount}
             onSelectNav={handleSelectNav}
             onSelectCategory={(cat) => {
               stopAllVideos();
+              detailReturnStackRef.current = [];
+              pendingScrollRestoreRef.current = null;
+              playerReturnScrollYRef.current = null;
               setPlayerState(null);
               setSelectedTitle(null);
               setSearchOpen(false);
+              setNotificationsCenterOpen(false);
               setDonationModalOpen(false);
               setActiveNav('home');
               setActiveCategory(cat);
@@ -3650,6 +4076,10 @@ export default function App() {
             onOpenSearch={() => {
               stopAllVideos();
               setSearchOpen(true);
+            }}
+            onOpenNotifications={() => {
+              stopAllVideos();
+              setNotificationsCenterOpen(true);
             }}
             onOpenProfile={() => {
               stopAllVideos();
@@ -3680,11 +4110,7 @@ export default function App() {
                 preferredAudioLanguage: defaultAudio === 'DUB' ? 'English' : 'Japanese',
               }))
             }
-            onBack={() => {
-              stopAllVideos();
-              setPlayerState(null);
-              setSelectedTitle(null);
-            }}
+            onBack={handleCloseDetailBack}
             onToggleMyList={handleToggleMyList}
             onPlayEpisode={(t, ep, startSecs) => handlePlayEpisode(t, ep, startSecs)}
             onToggleEpisodeWatched={(t, ep) =>
@@ -3713,6 +4139,7 @@ export default function App() {
             syncError={scheduleSyncError}
             syncSourceLabel={scheduleSourceLabel}
             reminderIds={scheduleReminderIds}
+            liveAiringRemindersEnabled={appSettings.liveAiringReminders}
             onSyncSchedule={() => handleSyncSchedule(false)}
             onToggleReminder={handleToggleScheduleReminder}
             onSelectTitle={handleOpenTitle}
@@ -3740,6 +4167,12 @@ export default function App() {
             onRemoveFromList={handleToggleMyList}
             onBrowseHome={() => handleSelectNav('home')}
           />
+        ) : activeNav === 'browse' ? (
+          <BrowseView
+            catalog={allCatalogTitles}
+            liveEpisodes={liveEpisodes}
+            onSelectTitle={handleOpenTitle}
+          />
         ) : activeNav === 'settings' ? (
           <SettingsView
             settings={appSettings}
@@ -3748,6 +4181,9 @@ export default function App() {
             profileDataById={profileDataById}
             savedTitleLookup={savedTitleLookup}
             scheduleReminderIds={scheduleReminderIds}
+            scheduleItems={scheduleItems}
+            notificationInbox={notificationInbox}
+            unreadNotificationCount={unreadNotificationCount}
             watchedCount={watchedEpisodeIds.length}
             googleUser={googleUser}
             isSigningInGoogle={isSigningInGoogle}
@@ -3759,6 +4195,10 @@ export default function App() {
             onUpdateSettings={(patch) => {
               setAppSettings((prev) => ({ ...prev, ...patch }));
               showToast('Settings saved');
+            }}
+            onResetSettings={() => {
+              setAppSettings(DEFAULT_APP_SETTINGS);
+              showToast('All settings reset to defaults');
             }}
             onUpdateQuality={handleUpdateQuality}
             onToggleAutoplay={handleToggleAutoplay}
@@ -3774,6 +4214,49 @@ export default function App() {
               setReloadNonce((n) => n + 1);
               showToast('Syncing live AniList catalog...');
             }}
+            onClearCache={async () => {
+              try {
+                window.localStorage.removeItem(STORAGE_KEYS.cachedCatalogue);
+                window.localStorage.removeItem(STORAGE_KEYS.cachedShelves);
+                window.localStorage.removeItem(STORAGE_KEYS.syncTime);
+                window.localStorage.removeItem(STORAGE_KEYS.scheduleItems);
+                window.localStorage.removeItem(STORAGE_KEYS.scheduleSyncedAt);
+                const toRemove: string[] = [];
+                for (let i = 0; i < window.localStorage.length; i += 1) {
+                  const k = window.localStorage.key(i);
+                  if (
+                    k &&
+                    (k.startsWith('burg_search_') ||
+                      k.startsWith('burg_kitsu_') ||
+                      k.startsWith('burg_poster_') ||
+                      k.startsWith('burg_stream_cache_'))
+                  ) {
+                    toRemove.push(k);
+                  }
+                }
+                toRemove.forEach((k) => window.localStorage.removeItem(k));
+              } catch {
+                // Ignore storage removal errors
+              }
+              try {
+                if (typeof window !== 'undefined' && 'caches' in window) {
+                  const cacheNames = await window.caches.keys();
+                  await Promise.all(
+                    cacheNames
+                      .filter((name) => !name.includes('precache'))
+                      .map((name) => window.caches.delete(name))
+                  );
+                }
+              } catch {
+                // Ignore CacheStorage errors
+              }
+              setAniListCache({});
+              setCatalogueItems([]);
+              setLastSyncTime(null);
+              setReloadNonce((n) => n + 1);
+              setLiveNonce((n) => n + 1);
+              showToast('App cache cleared & syncing fresh catalog');
+            }}
             onClearHistory={() => {
               setContinueWatching([]);
               setWatchedEpisodeIds([]);
@@ -3782,6 +4265,35 @@ export default function App() {
               }
               showToast(`Watch history cleared for ${activeProfile.name}`);
             }}
+            onRemoveScheduleReminder={(key) => {
+              setScheduleReminderIds((prev) => prev.filter((id) => id !== key));
+              showToast('Episode reminder removed');
+            }}
+            onMarkNotificationsRead={() => {
+              setNotificationInbox((prev) => prev.map((n) => ({ ...n, read: true })));
+            }}
+            onClearNotifications={() => {
+              setNotificationInbox([]);
+              showToast('Alert history cleared');
+            }}
+            onRecordTestNotification={(item) => {
+              setNotificationInbox((prev) => [item, ...prev].slice(0, 30));
+            }}
+            onOpenNotificationMedia={(mediaId) => {
+              const found =
+                allCatalogTitles.find((t) => t.id === mediaId) ||
+                scheduleItems.find((s) => s.media.id === mediaId)?.media ||
+                liveEpisodes.find((l) => l.media.id === mediaId)?.media ||
+                savedTitleLookup[mediaId];
+              if (found) {
+                handleOpenTitle(found);
+              } else {
+                handleSelectNav('schedule');
+              }
+            }}
+            onOpenNotificationsCenter={() => setNotificationsCenterOpen(true)}
+            onEnableMobilePush={() => enableAndSyncWebPush(pushPrefsPayload)}
+            onTestBackgroundPush={() => sendTestBackgroundPush(pushPrefsPayload, 5000)}
             onRestoreBackup={handleRestoreBackup}
             onOpenUpdateModal={(res) => {
               clearSkippedUpdateVersion();
@@ -3811,9 +4323,9 @@ export default function App() {
                 role="tablist"
                 aria-label="Content categories"
                 data-tv-row="true"
-                className="w-full md:w-auto md:min-w-[360px] grid grid-cols-3 p-1 rounded-full bg-[#18191e] border border-zinc-800/80"
+                className="w-full md:w-auto md:min-w-[260px] grid grid-cols-2 p-1 rounded-full bg-[#18191e] border border-zinc-800/80"
               >
-                {(['Series', 'Movie', 'Tv Show'] as ContentCategory[]).map((cat) => {
+                {(['Series', 'Movie'] as ContentCategory[]).map((cat) => {
                   const isActive = activeCategory === cat;
                   return (
                     <button
@@ -4861,27 +5373,29 @@ export default function App() {
                   </p>
                   <button
                     type="button"
-                    onClick={() => setContinueWatching(INITIAL_CONTINUE_WATCHING)}
+                    onClick={() => setSearchOpen(true)}
                     className="min-h-[36px] px-3.5 rounded-full bg-[#1f2027] hover:bg-[#2a2b34] border border-zinc-700 text-xs font-semibold text-white cursor-pointer transition-colors whitespace-nowrap"
                   >
-                    Restore Picks
+                    Browse Anime
                   </button>
                 </div>
               )}
             </section>
 
-            {/* Live New Episodes from AniList airingSchedules */}
-            <LiveEpisodesShelf
-              episodes={liveEpisodes}
-              isLoading={isLoadingLiveEpisodes}
-              lastUpdated={liveUpdatedAt}
-              showLiveBadges={appSettings.liveAiringReminders}
-              onRefresh={() => setLiveNonce((n) => n + 1)}
-              onSelectTitle={handleOpenTitle}
-              onSeeAll={() => setSeeAllSection('Live New Episodes')}
-            />
+            {/* Live New Episodes from AniList airingSchedules (Series only, hidden on Movie tab) */}
+            {activeCategory !== 'Movie' && (
+              <LiveEpisodesShelf
+                episodes={liveEpisodes}
+                isLoading={isLoadingLiveEpisodes}
+                lastUpdated={liveUpdatedAt}
+                showLiveBadges={appSettings.liveAiringReminders}
+                onRefresh={() => setLiveNonce((n) => n + 1)}
+                onSelectTitle={handleOpenTitle}
+                onSeeAll={() => setSeeAllSection('Live New Episodes')}
+              />
+            )}
 
-            {/* 5 Crunchyroll-Style Anime Shelves */}
+            {/* Crunchyroll-Style Anime Shelves */}
             {isLoadingFeed && !liveFeed && orderedHomePool.length === 0 ? (
               <section aria-label="Loading anime shelves" className="space-y-3">
                 <div className="h-6 w-40 rounded bg-[#18191e] animate-pulse" />
@@ -4900,15 +5414,17 @@ export default function App() {
               </section>
             ) : (
               <>
-                <AnimeShelf
-                  id="new-episodes-heading"
-                  rowId="newRow"
-                  title="New Episodes"
-                  items={newEpisodesItems}
-                  rowLimit={isTvMode ? 12 : 15}
-                  onSeeAll={() => setSeeAllSection('New Episodes')}
-                  onSelectTitle={handleOpenTitle}
-                />
+                {activeCategory !== 'Movie' && (
+                  <AnimeShelf
+                    id="new-episodes-heading"
+                    rowId="newRow"
+                    title="New Episodes"
+                    items={newEpisodesItems}
+                    rowLimit={isTvMode ? 12 : 15}
+                    onSeeAll={() => setSeeAllSection('New Episodes')}
+                    onSelectTitle={handleOpenTitle}
+                  />
+                )}
 
                 <AnimeShelf
                   id="recently-added-heading"
@@ -4981,22 +5497,88 @@ export default function App() {
         />
       )}
 
-      {seeAllSection && (
-        <SeeAllModal
-          title={seeAllSection}
-          items={seeAllItems}
-          onClose={() => setSeeAllSection(null)}
-          onSelectTitle={handleOpenTitle}
-        />
-      )}
+      <div className={selectedTitle ? 'hidden' : 'contents'}>
+        {seeAllSection && (
+          <SeeAllModal
+            title={seeAllSection}
+            items={seeAllItems}
+            activeCategory={activeCategory}
+            liveEpisodes={liveEpisodes}
+            catalog={allCatalogTitles}
+            isHidden={Boolean(selectedTitle)}
+            onClose={() => setSeeAllSection(null)}
+            onSelectTitle={handleOpenTitle}
+          />
+        )}
 
-      {searchOpen && (
-        <SearchOverlay
-          catalog={allCatalogTitles}
-          onClose={() => setSearchOpen(false)}
-          onSelectTitle={handleOpenTitle}
-        />
-      )}
+        {searchOpen && (
+          <SearchOverlay
+            catalog={allCatalogTitles}
+            isHidden={Boolean(selectedTitle)}
+            onClose={() => setSearchOpen(false)}
+            onSelectTitle={handleOpenTitle}
+          />
+        )}
+
+        {notificationsCenterOpen && (
+          <NotificationsCenter
+            inbox={notificationInbox}
+            unreadCount={unreadNotificationCount}
+            scheduleReminderIds={scheduleReminderIds}
+            scheduleItems={scheduleItems}
+            liveEpisodes={liveEpisodes}
+            savedTitleLookup={savedTitleLookup}
+            trackedMediaIds={new Set([
+              ...myListIds,
+              ...continueWatching.map((c) => c.titleId),
+              ...aniListEntries.map((e) => e.media.id),
+              ...malEntries.map((e) => e.media.id),
+            ])}
+            newEpisodeAlertsEnabled={appSettings.newEpisodeAlerts}
+            liveAiringRemindersEnabled={appSettings.liveAiringReminders}
+            isHidden={Boolean(selectedTitle)}
+            onClose={() => setNotificationsCenterOpen(false)}
+            onOpenMedia={(mediaId) => {
+              const found =
+                allCatalogTitles.find((t) => t.id === mediaId) ||
+                scheduleItems.find((s) => s.media.id === mediaId)?.media ||
+                liveEpisodes.find((l) => l.media.id === mediaId)?.media ||
+                savedTitleLookup[mediaId];
+              if (found) {
+                handleOpenTitle(found);
+              } else {
+                handleSelectNav('schedule');
+              }
+            }}
+            onMarkItemRead={(id) => {
+              setNotificationInbox((prev) =>
+                prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+              );
+            }}
+            onMarkAllRead={() => {
+              setNotificationInbox((prev) => prev.map((n) => ({ ...n, read: true })));
+              showToast('All notifications marked as read');
+            }}
+            onClearAll={() => {
+              setNotificationInbox([]);
+              showToast('Notifications cleared');
+            }}
+            onRemoveReminder={(key) => {
+              setScheduleReminderIds((prev) => prev.filter((id) => id !== key));
+              showToast('Episode reminder removed');
+            }}
+            onRecordTestNotification={(item) => {
+              setNotificationInbox((prev) => [item, ...prev].slice(0, 30));
+            }}
+            onEnableMobilePush={() => enableAndSyncWebPush(pushPrefsPayload)}
+            onOpenNotificationSettings={() => {
+              setSettingsInitialSection('notif');
+              handleSelectNav('settings');
+            }}
+            onShowToast={showToast}
+          />
+        )}
+      </div>
 
       {rouletteOpen && (
         <AnimeRouletteModal
@@ -5207,6 +5789,13 @@ export default function App() {
           onClose={() => {
             stopAllVideos();
             setPlayerState(null);
+            if (!selectedTitleRef.current && playerReturnScrollYRef.current !== null) {
+              const returnY = playerReturnScrollYRef.current;
+              playerReturnScrollYRef.current = null;
+              window.requestAnimationFrame(() => {
+                window.scrollTo({ top: returnY, behavior: 'auto' });
+              });
+            }
           }}
           onProgressUpdate={handleProgressUpdate}
           onSelectEpisode={(nextEp) =>

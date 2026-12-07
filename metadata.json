@@ -1,9 +1,7 @@
 {
   "name": "BURG.",
   "description": "Stream curated anime series, theatrical films, and episodic shows with offline downloads and watchlists.",
-  "requestFramePermissions": [
-    "microphone"
-  ],
+  "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

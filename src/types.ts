@@ -1,6 +1,6 @@
-export type ContentCategory = 'Series' | 'Movie' | 'Tv Show';
+export type ContentCategory = 'Series' | 'Movie';
 
-export type NavTab = 'home' | 'schedule' | 'mylist' | 'settings';
+export type NavTab = 'home' | 'schedule' | 'mylist' | 'browse' | 'settings';
 
 export interface Episode {
   id: string;
@@ -191,7 +191,7 @@ export interface AppSettings {
   skipButtonLength: '10s' | '30s' | '85s' | '90s';
   watchedThreshold: '50%' | '80%' | '90%' | '100%';
   defaultPlayerQuality: 'Auto' | 'Highest' | '1080p' | '720p' | '480p';
-  bufferSize: 'Automatic' | 'Small' | 'Medium' | 'Large';
+  bufferSize: 'Automatic' | '5s' | '10s' | '20s' | '30s' | '60s';
   playbackSpeed: '0.5x' | '1x' | '1.25x' | '1.5x' | '2x';
   preferredAudioLanguage: 'Automatic' | 'Japanese' | 'English' | 'Hindi';
   secondChoiceAudio: 'Automatic' | 'Japanese' | 'English' | 'Hindi';

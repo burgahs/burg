@@ -5,8 +5,8 @@ import {
   type AppUpdateCloudConfig,
 } from '@/src/firebase';
 
-export const CURRENT_APP_VERSION = '2.4.0';
-export const CURRENT_VERSION_CODE = 240;
+export const CURRENT_APP_VERSION = '2.4.1';
+export const CURRENT_VERSION_CODE = 241;
 
 export const APP_UPDATE_STORAGE_KEY = 'burg_app_update_config_v1';
 export const APP_UPDATE_SKIPPED_KEY = 'burg_skipped_update_version_v1';
@@ -40,6 +40,7 @@ export interface UpdateCheckResult {
   minAndroid: string;
   forceUpdate: boolean;
   swWaiting: boolean;
+  warning?: string | null;
 }
 
 export interface UpdateDownloadProgress {
@@ -194,13 +195,21 @@ export function getLastUpdateCheckedAt(): number | null {
   }
 }
 
-async function checkWaitingServiceWorker(): Promise<boolean> {
+async function checkWaitingServiceWorker(autoActivate: boolean): Promise<boolean> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return false;
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     if (!reg) return false;
     await reg.update().catch(() => {});
-    return Boolean(reg.waiting);
+    if (reg.waiting) {
+      if (autoActivate) {
+        // Apply web updates quietly in the background without popping up an update prompt
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        return false;
+      }
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -223,28 +232,195 @@ export async function applyWaitingServiceWorkerUpdate(): Promise<boolean> {
   return false;
 }
 
+interface ServerUpdateFetchOutcome {
+  ok: boolean;
+  data: Record<string, unknown> | null;
+  errorMessage: string | null;
+  staticHostFallback: boolean;
+}
+
+async function fetchServerUpdateMetadata(): Promise<ServerUpdateFetchOutcome> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch('/api/app-update', {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+    if (!res.ok) {
+      let apiError = '';
+      if (contentType.includes('application/json')) {
+        try {
+          const errBody = (await res.json()) as { error?: unknown };
+          if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+            apiError = errBody.error.trim();
+          }
+        } catch {
+          // Ignore malformed error body
+        }
+      }
+
+      if (res.status === 429) {
+        return {
+          ok: false,
+          data: null,
+          errorMessage: 'Too many update checks right now. Please wait a minute and try again.',
+          staticHostFallback: false,
+        };
+      }
+      if (res.status === 404) {
+        return {
+          ok: false,
+          data: null,
+          errorMessage: 'Update server endpoint was not found on this host.',
+          staticHostFallback: true,
+        };
+      }
+      return {
+        ok: false,
+        data: null,
+        errorMessage:
+          apiError ||
+          (res.status >= 500
+            ? `Update server is temporarily unavailable (HTTP ${res.status}).`
+            : `Update check failed (HTTP ${res.status}).`),
+        staticHostFallback: false,
+      };
+    }
+
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        data: null,
+        errorMessage: 'Update server returned a web page instead of release data.',
+        staticHostFallback: contentType.includes('text/html'),
+      };
+    }
+
+    const parsed = (await res.json()) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        data: null,
+        errorMessage: 'Received invalid update metadata from server.',
+        staticHostFallback: false,
+      };
+    }
+
+    return {
+      ok: true,
+      data: parsed as Record<string, unknown>,
+      errorMessage: null,
+      staticHostFallback: false,
+    };
+  } catch (err) {
+    const e = err as Error;
+    if (e?.name === 'AbortError') {
+      return {
+        ok: false,
+        data: null,
+        errorMessage: 'Update check timed out. Check your internet connection and try again.',
+        staticHostFallback: false,
+      };
+    }
+    return {
+      ok: false,
+      data: null,
+      errorMessage: 'Could not reach the update server. Check your connection and try again.',
+      staticHostFallback: false,
+    };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+interface CloudUpdateFetchOutcome {
+  ok: boolean;
+  config: AppUpdateCloudConfig | null;
+  errorMessage: string | null;
+}
+
+async function fetchCloudUpdateSafely(): Promise<CloudUpdateFetchOutcome> {
+  try {
+    const config = await Promise.race<AppUpdateCloudConfig | null>([
+      fetchAppUpdateConfigFromCloud(),
+      new Promise<null>((_resolve, reject) => {
+        window.setTimeout(() => reject(new Error('Cloud update check timed out.')), 8000);
+      }),
+    ]);
+    return { ok: true, config, errorMessage: null };
+  } catch (err) {
+    return {
+      ok: false,
+      config: null,
+      errorMessage: (err as Error)?.message || 'Cloud release channel could not be reached.',
+    };
+  }
+}
+
 export async function checkForAppUpdates(options?: {
   respectSkipped?: boolean;
+  silent?: boolean;
 }): Promise<UpdateCheckResult> {
   const respectSkipped = options?.respectSkipped ?? false;
+  const silent = options?.silent ?? respectSkipped;
   const checkedAt = Date.now();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (!silent) {
+      throw new Error('You are currently offline. Connect to Wi-Fi or mobile data and try again.');
+    }
+    return {
+      checkedAt,
+      currentVersion: CURRENT_APP_VERSION,
+      currentVersionCode: CURRENT_VERSION_CODE,
+      latestVersion: CURRENT_APP_VERSION,
+      latestVersionCode: CURRENT_VERSION_CODE,
+      hasUpdate: false,
+      isSkipped: false,
+      updateSource: 'up-to-date',
+      releaseNotes: DEFAULT_APP_UPDATE_CONFIG.releaseNotes,
+      downloadUrl: '/api/download/apk',
+      apkSizeBytes: null,
+      sha256: null,
+      minAndroid: '7.0 (API 24)',
+      forceUpdate: false,
+      swWaiting: false,
+      warning: null,
+    };
+  }
+
+  const [serverOutcome, cloudOutcome, swWaiting] = await Promise.all([
+    fetchServerUpdateMetadata(),
+    fetchCloudUpdateSafely(),
+    checkWaitingServiceWorker(silent),
+  ]);
+
+  const cloudConfig = cloudOutcome.config;
+  if (cloudConfig) {
+    writeLocalAppUpdateConfig(normalizeAppUpdateConfig(cloudConfig));
+  }
+
+  if (!silent && !serverOutcome.ok) {
+    const canFallbackToCloud =
+      serverOutcome.staticHostFallback && cloudOutcome.ok;
+    if (!canFallbackToCloud && !cloudConfig?.enabled) {
+      throw new Error(
+        serverOutcome.errorMessage ||
+          cloudOutcome.errorMessage ||
+          'Unable to check for updates right now. Please try again.'
+      );
+    }
+  }
 
   try {
     window.localStorage.setItem(APP_UPDATE_LAST_CHECKED_KEY, String(checkedAt));
   } catch {
     // Ignore storage errors
-  }
-
-  const [serverMeta, cloudConfig, swWaiting] = await Promise.all([
-    fetch('/api/app-update', { cache: 'no-store' })
-      .then(async (res) => (res.ok ? ((await res.json()) as Record<string, unknown>) : null))
-      .catch(() => null),
-    fetchAppUpdateConfigFromCloud().catch(() => null),
-    checkWaitingServiceWorker(),
-  ]);
-
-  if (cloudConfig) {
-    writeLocalAppUpdateConfig(normalizeAppUpdateConfig(cloudConfig));
   }
 
   let latestVersion = CURRENT_APP_VERSION;
@@ -256,6 +432,7 @@ export async function checkForAppUpdates(options?: {
   let minAndroid = '7.0 (API 24)';
   let forceUpdate = false;
 
+  const serverMeta = serverOutcome.data;
   if (serverMeta && typeof serverMeta === 'object') {
     const srvVer = String(serverMeta.latestVersion || '').trim();
     if (/^\d+\.\d+\.\d+$/.test(srvVer) && compareSemver(srvVer, latestVersion) > 0) {
@@ -304,7 +481,8 @@ export async function checkForAppUpdates(options?: {
     compareSemver(latestVersion, CURRENT_APP_VERSION) > 0 ||
     latestVersionCode > CURRENT_VERSION_CODE;
 
-  const hasUpdate = versionAhead || swWaiting;
+  // Routine Service Worker updates apply seamlessly and should never trigger automatic launch popups
+  const hasUpdate = silent ? versionAhead : versionAhead || swWaiting;
   const skippedVersion = getSkippedUpdateVersion();
   const isSkipped =
     respectSkipped &&
@@ -312,6 +490,11 @@ export async function checkForAppUpdates(options?: {
     !forceUpdate &&
     Boolean(skippedVersion) &&
     skippedVersion === (versionAhead ? latestVersion : `${CURRENT_APP_VERSION}-sw`);
+
+  let warning: string | null = null;
+  if (!silent && !serverOutcome.ok && cloudOutcome.ok) {
+    warning = 'Checked cloud releases only; local update endpoint is unavailable on this host.';
+  }
 
   return {
     checkedAt,
@@ -321,14 +504,15 @@ export async function checkForAppUpdates(options?: {
     latestVersionCode,
     hasUpdate,
     isSkipped,
-    updateSource: versionAhead ? 'release' : swWaiting ? 'service-worker' : 'up-to-date',
+    updateSource: versionAhead ? 'release' : !silent && swWaiting ? 'service-worker' : 'up-to-date',
     releaseNotes,
     downloadUrl,
     apkSizeBytes,
     sha256,
     minAndroid,
     forceUpdate,
-    swWaiting,
+    swWaiting: !silent && swWaiting,
+    warning,
   };
 }
 
@@ -385,7 +569,7 @@ export async function downloadAndPrepareUpdatePackage(
   update: UpdateCheckResult,
   onProgress?: (progress: UpdateDownloadProgress) => void
 ): Promise<DownloadedUpdatePackage> {
-  if (update.updateSource === 'service-worker' && update.swWaiting) {
+  if (update.updateSource === 'service-worker') {
     onProgress?.({
       percent: 100,
       loadedBytes: 1,
@@ -393,9 +577,16 @@ export async function downloadAndPrepareUpdatePackage(
       stage: 'installing',
     });
     const reloaded = await applyWaitingServiceWorkerUpdate();
-    if (reloaded) {
-      return { mode: 'pwa-reload', filename: `BURG-v${update.latestVersion}` };
+    if (!reloaded && typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 250);
     }
+    return { mode: 'pwa-reload', filename: `BURG-v${update.latestVersion}` };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Cannot download update while offline. Reconnect to the internet and retry.');
   }
 
   onProgress?.({
@@ -432,79 +623,135 @@ export async function downloadAndPrepareUpdatePackage(
     return { mode: 'apk', filename: `BURG-v${update.latestVersion}.apk` };
   }
 
-  const response = await fetch(targetUrl, { cache: 'no-store' });
-  if (!response.ok) {
-    throw new Error(`Update download failed (HTTP ${response.status}).`);
-  }
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 45000);
 
-  const headerLen = Number(response.headers.get('content-length') || 0);
-  const expectedTotal =
-    Number.isFinite(headerLen) && headerLen > 0 ? headerLen : update.apkSizeBytes;
-
-  let blob: Blob;
-  if (response.body) {
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const pct = expectedTotal
-          ? Math.min(96, Math.max(8, Math.round((loaded / expectedTotal) * 95)))
-          : 50;
-        onProgress?.({
-          percent: pct,
-          loadedBytes: loaded,
-          totalBytes: expectedTotal,
-          stage: 'downloading',
-        });
-      }
+  let response: Response;
+  try {
+    response = await fetch(targetUrl, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    window.clearTimeout(timeoutId);
+    const e = err as Error;
+    if (e?.name === 'AbortError') {
+      throw new Error('Update download timed out. Please check your connection and try again.');
     }
-    blob = new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' });
-  } else {
-    blob = await response.blob();
+    throw new Error('Network error while downloading update package. Please check your connection.');
   }
 
-  if (blob.size < 1024) {
-    throw new Error('Downloaded update package was incomplete or corrupted.');
+  try {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    if (!response.ok) {
+      let serverMsg = '';
+      if (contentType.includes('application/json')) {
+        try {
+          const errJson = (await response.json()) as { error?: unknown };
+          if (typeof errJson?.error === 'string' && errJson.error.trim()) {
+            serverMsg = errJson.error.trim();
+          }
+        } catch {
+          // Ignore malformed JSON error response
+        }
+      }
+      if (response.status === 429) {
+        throw new Error('Too many download requests. Please wait a minute and try again.');
+      }
+      if (response.status === 404) {
+        throw new Error('Update APK package was not found on the server (HTTP 404).');
+      }
+      throw new Error(serverMsg || `Update download failed (HTTP ${response.status}).`);
+    }
+
+    if (contentType.includes('text/html')) {
+      throw new Error('APK download is unavailable on this host (received a web page instead of an APK file).');
+    }
+    if (contentType.includes('application/json')) {
+      let jsonError = '';
+      try {
+        const body = (await response.json()) as { error?: unknown };
+        if (typeof body?.error === 'string' && body.error.trim()) {
+          jsonError = body.error.trim();
+        }
+      } catch {
+        // Ignore parse failure
+      }
+      throw new Error(jsonError || 'Update server did not return an APK file.');
+    }
+
+    const headerLen = Number(response.headers.get('content-length') || 0);
+    const expectedTotal =
+      Number.isFinite(headerLen) && headerLen > 0 ? headerLen : update.apkSizeBytes;
+
+    let blob: Blob;
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          const pct = expectedTotal
+            ? Math.min(96, Math.max(8, Math.round((loaded / expectedTotal) * 95)))
+            : 50;
+          onProgress?.({
+            percent: pct,
+            loadedBytes: loaded,
+            totalBytes: expectedTotal,
+            stage: 'downloading',
+          });
+        }
+      }
+      blob = new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' });
+    } else {
+      blob = await response.blob();
+    }
+
+    if (blob.size < 1024) {
+      throw new Error('Downloaded update package was incomplete or corrupted. Please retry.');
+    }
+
+    onProgress?.({
+      percent: 98,
+      loadedBytes: blob.size,
+      totalBytes: blob.size,
+      stage: 'verifying',
+    });
+
+    // Verify APK/ZIP header bytes ('PK')
+    const headerBytes = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+    if (headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b) {
+      throw new Error('Downloaded file is not a valid Android APK package. Please retry or use Direct Download.');
+    }
+
+    const safeVer = update.latestVersion.replace(/[^0-9.]/g, '') || CURRENT_APP_VERSION;
+    const filename = `BURG-v${safeVer}.apk`;
+    const blobUrl = URL.createObjectURL(blob);
+
+    onProgress?.({
+      percent: 100,
+      loadedBytes: blob.size,
+      totalBytes: blob.size,
+      stage: 'installing',
+    });
+
+    triggerApkDownloadFromBlobUrl(blobUrl, filename);
+
+    return {
+      mode: 'apk',
+      filename,
+      blobUrl,
+      sizeBytes: blob.size,
+    };
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-
-  onProgress?.({
-    percent: 98,
-    loadedBytes: blob.size,
-    totalBytes: blob.size,
-    stage: 'verifying',
-  });
-
-  // Verify APK/ZIP header bytes ('PK')
-  const headerBytes = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
-  if (headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b) {
-    throw new Error('Update package verification failed (invalid APK archive).');
-  }
-
-  const safeVer = update.latestVersion.replace(/[^0-9.]/g, '') || CURRENT_APP_VERSION;
-  const filename = `BURG-v${safeVer}.apk`;
-  const blobUrl = URL.createObjectURL(blob);
-
-  onProgress?.({
-    percent: 100,
-    loadedBytes: blob.size,
-    totalBytes: blob.size,
-    stage: 'installing',
-  });
-
-  triggerApkDownloadFromBlobUrl(blobUrl, filename);
-
-  return {
-    mode: 'apk',
-    filename,
-    blobUrl,
-    sizeBytes: blob.size,
-  };
 }
 
 export function triggerApkDownloadFromBlobUrl(blobUrl: string, filename: string): void {

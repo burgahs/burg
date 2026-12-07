@@ -36,6 +36,17 @@ import {
   checkAniPmAudioAvailability,
   resolveAniPmStream,
 } from './src/server/anipm.ts';
+import {
+  dispatchDueBackgroundPushes,
+  getActivePushSubscriberCount,
+  getVapidKeyState,
+  removePushSubscriber,
+  sendWebPushNotification,
+  upsertPushSubscriber,
+  validatePushEndpointUrl,
+  validatePushSubscriptionInput,
+  type PushAiringScheduleEntry,
+} from './src/server/webPush.ts';
 
 dotenv.config();
 
@@ -326,6 +337,8 @@ async function buildExpressApp(): Promise<express.Express> {
   app.use('/api/mal/login', createRateLimiter(20, 60_000));
   app.use('/api/download/apk', createRateLimiter(15, 60_000));
   app.use('/api/app-update', createRateLimiter(30, 60_000));
+  app.use('/api/push/subscribe', createRateLimiter(40, 60_000));
+  app.use('/api/push/test', createRateLimiter(15, 60_000));
   app.use('/api/hls-proxy', createRateLimiter(2400, 60_000));
   app.use('/api/media-proxy', createRateLimiter(1200, 60_000));
 
@@ -666,28 +679,39 @@ async function buildExpressApp(): Promise<express.Express> {
     })();
 
     const profileHeadTask = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
       try {
         const profRes = await fetch(
           `https://myanimelist.net/profile/${encodeURIComponent(cleanUser)}`,
-          { method: 'HEAD', headers: browserHeaders }
+          { method: 'HEAD', headers: browserHeaders, signal: controller.signal }
         );
         return { status: profRes.status, ok: profRes.ok };
       } catch {
         return { status: 0, ok: false };
+      } finally {
+        clearTimeout(timer);
       }
     })();
 
     const fetchListPage = async (targetUser: string, offset: number) => {
-      return fetch(
-        `https://myanimelist.net/animelist/${encodeURIComponent(targetUser)}/load.json?offset=${offset}&status=7`,
-        {
-          headers: {
-            Accept: 'application/json, text/plain, */*',
-            ...browserHeaders,
-            Referer: `https://myanimelist.net/animelist/${encodeURIComponent(targetUser)}`,
-          },
-        }
-      );
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3200);
+      try {
+        return await fetch(
+          `https://myanimelist.net/animelist/${encodeURIComponent(targetUser)}/load.json?offset=${offset}&status=7`,
+          {
+            headers: {
+              Accept: 'application/json, text/plain, */*',
+              ...browserHeaders,
+              Referer: `https://myanimelist.net/animelist/${encodeURIComponent(targetUser)}`,
+            },
+            signal: controller.signal,
+          }
+        );
+      } finally {
+        clearTimeout(timer);
+      }
     };
 
     const [jikanOutcome, headOutcome, firstPageRes] = await Promise.all([
@@ -715,34 +739,45 @@ async function buildExpressApp(): Promise<express.Express> {
 
     const rawEntries: Array<Record<string, unknown>> = [];
     let blockedAsPrivate = false;
-    for (let page = 0; page < 5; page += 1) {
-      const offset = page * 300;
-      const listRes =
-        page === 0 && firstPageRes && resolvedName === cleanUser
-          ? firstPageRes
-          : await fetchListPage(resolvedName, offset);
+    const page0Res =
+      firstPageRes && resolvedName === cleanUser
+        ? firstPageRes
+        : await fetchListPage(resolvedName, 0).catch(() => null);
 
-      if (listRes.status === 400 || listRes.status === 403) {
-        if (page === 0) blockedAsPrivate = true;
-        break;
-      }
-
-      if (!listRes.ok) break;
-      const parsed = (await listRes.json().catch(() => null)) as
-        | Array<Record<string, unknown>>
-        | { errors?: Array<{ message?: string }> }
-        | null;
-
-      if (!Array.isArray(parsed)) {
-        if (page === 0 && parsed && typeof parsed === 'object' && Array.isArray(parsed.errors)) {
+    let page0Count = 0;
+    if (page0Res) {
+      if (page0Res.status === 400 || page0Res.status === 403) {
+        blockedAsPrivate = true;
+      } else if (page0Res.ok) {
+        const parsed0 = (await page0Res.json().catch(() => null)) as
+          | Array<Record<string, unknown>>
+          | { errors?: Array<{ message?: string }> }
+          | null;
+        if (Array.isArray(parsed0)) {
+          verifiedExists = true;
+          rawEntries.push(...parsed0);
+          page0Count = parsed0.length;
+        } else if (parsed0 && typeof parsed0 === 'object' && Array.isArray(parsed0.errors)) {
           blockedAsPrivate = true;
         }
-        break;
       }
+    }
 
-      verifiedExists = true;
-      rawEntries.push(...parsed);
-      if (parsed.length < 300) break;
+    if (!blockedAsPrivate && page0Count === 300) {
+      const extraOffsets = [300, 600, 900];
+      const extraPages = await Promise.allSettled(
+        extraOffsets.map(async (offset) => {
+          const listRes = await fetchListPage(resolvedName, offset);
+          if (!listRes.ok) return [] as Array<Record<string, unknown>>;
+          const parsed = (await listRes.json().catch(() => null)) as unknown;
+          return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+        })
+      );
+      for (const outcome of extraPages) {
+        if (outcome.status === 'fulfilled' && outcome.value.length > 0) {
+          rawEntries.push(...outcome.value);
+        }
+      }
     }
 
     if (blockedAsPrivate) {
@@ -1664,9 +1699,10 @@ async function buildExpressApp(): Promise<express.Express> {
         .join(', ');
       const gqlQuery = `
         query ${varDefs ? `(${varDefs})` : ''} {
-          Page(page: 1, perPage: 45) {
+          Page(page: 1, perPage: 50) {
             media(
               type: ANIME
+              format_in: [TV, TV_SHORT, MOVIE, OVA, ONA, SPECIAL]
               isAdult: false
               sort: ${hasSearch ? '[SEARCH_MATCH, POPULARITY_DESC]' : '[POPULARITY_DESC, TRENDING_DESC]'}
               ${hasSearch ? 'search: $search' : ''}
@@ -1741,18 +1777,14 @@ async function buildExpressApp(): Promise<express.Express> {
           medium?: string;
         };
         const format = String(m.format || 'TV');
-        const category =
-          format === 'MOVIE'
-            ? 'Movie'
-            : format === 'ONA' || format === 'OVA' || format === 'SPECIAL'
-              ? 'Tv Show'
-              : 'Series';
+        const category = format === 'MOVIE' ? 'Movie' : 'Series';
         const mainTitle =
           titleObj.english || titleObj.romaji || titleObj.native || 'Untitled Anime';
         const romajiOrNative =
           titleObj.romaji && titleObj.romaji !== mainTitle ? titleObj.romaji : undefined;
-        const poster = coverObj.extraLarge || coverObj.large || coverObj.medium || '';
-        const backdrop = String(m.bannerImage || poster || '');
+        const poster = coverObj.large || coverObj.extraLarge || coverObj.medium || '';
+        const coverLargeRes = coverObj.extraLarge || coverObj.large || coverObj.medium || '';
+        const backdrop = String(m.bannerImage || coverLargeRes || poster || '');
         const synopsis = stripHtmlSummary(m.description as string | undefined) || 'Streaming on BURG.';
         const totalPlanned = Number(m.episodes) || 0;
         const nextEpObj = (m.nextAiringEpisode || {}) as { episode?: number | null };
@@ -1779,14 +1811,14 @@ async function buildExpressApp(): Promise<express.Express> {
           : [];
         const mergedGenres = Array.from(new Set([...baseGenres, ...tagGenres])).slice(0, 6);
         const startDateObj = (m.startDate || {}) as { year?: number | null };
-        const resolvedYear =
-          Number(m.seasonYear) || Number(startDateObj.year) || new Date().getFullYear();
+        const rawYear = Number(m.seasonYear) || Number(startDateObj.year) || 0;
+        const resolvedYear = rawYear > 1900 ? rawYear : 0;
 
         return {
           id,
           malId: Number(m.idMal) || undefined,
           title: mainTitle,
-          englishTitle: titleObj.english || romajiOrNative,
+          englishTitle: romajiOrNative,
           synonyms: Array.isArray(m.synonyms) ? m.synonyms : undefined,
           category,
           countryOfOrigin: m.countryOfOrigin || 'JP',
@@ -1799,7 +1831,7 @@ async function buildExpressApp(): Promise<express.Express> {
           genres: mergedGenres.length > 0 ? mergedGenres : ['Anime'],
           synopsis,
           poster,
-          coverExtraLarge: poster || undefined,
+          coverExtraLarge: coverLargeRes || undefined,
           backdrop,
           popularity: Number(m.popularity) || 0,
           section: 'trending',
@@ -1859,18 +1891,22 @@ async function buildExpressApp(): Promise<express.Express> {
       const animeCat = (json.categories || []).find((c) => c.type === 'anime') || json.categories?.[0];
       const rows = Array.isArray(animeCat?.items) ? animeCat.items : [];
       return rows
-        .filter((item) => Number(item.id) > 0 && item.name)
+        .filter((item) => {
+          const mediaTypeUpper = String(item.payload?.media_type || 'TV').toUpperCase();
+          return (
+            Number(item.id) > 0 &&
+            Boolean(item.name) &&
+            mediaTypeUpper !== 'MUSIC' &&
+            mediaTypeUpper !== 'PV' &&
+            mediaTypeUpper !== 'CM'
+          );
+        })
         .map((item) => {
           const malId = Number(item.id);
           const id = `mal-${malId}`;
           const mainTitle = String(item.name || 'Untitled Anime').trim();
           const rawType = String(item.payload?.media_type || 'TV').toLowerCase();
-          const category =
-            rawType === 'movie'
-              ? 'Movie'
-              : rawType === 'ova' || rawType === 'ona' || rawType === 'special'
-                ? 'Tv Show'
-                : 'Series';
+          const category = rawType === 'movie' ? 'Movie' : 'Series';
           const poster = upgradeMalPosterUrl(item.image_url || item.thumbnail_url);
           const scoreNum = Number(item.payload?.score);
           const synopsis = item.payload?.aired
@@ -1884,7 +1920,7 @@ async function buildExpressApp(): Promise<express.Express> {
             category,
             countryOfOrigin: 'JP',
             rating: Number.isFinite(scoreNum) && scoreNum > 0 ? scoreNum.toFixed(1) : 'N/A',
-            year: parsedYear || new Date().getFullYear(),
+            year: parsedYear > 1900 ? parsedYear : 0,
             _yearEstimated: !parsedYear,
             seasonsCount: 1,
             episodesCount: category === 'Movie' ? 1 : 0,
@@ -1954,7 +1990,14 @@ async function buildExpressApp(): Promise<express.Express> {
           .filter((item) => {
             const malId = Number(item.mal_id);
             const ratingStr = String(item.rating || '');
-            return malId > 0 && !ratingStr.startsWith('Rx');
+            const typeUpper = String(item.type || 'TV').toUpperCase();
+            return (
+              malId > 0 &&
+              !ratingStr.startsWith('Rx') &&
+              typeUpper !== 'MUSIC' &&
+              typeUpper !== 'PV' &&
+              typeUpper !== 'CM'
+            );
           })
           .map((item) => {
             const malId = Number(item.mal_id);
@@ -1970,12 +2013,7 @@ async function buildExpressApp(): Promise<express.Express> {
               images.jpg?.image_url ||
               '';
             const rawType = String(item.type || 'TV').toLowerCase();
-            const category =
-              rawType === 'movie'
-                ? 'Movie'
-                : rawType === 'ova' || rawType === 'ona' || rawType === 'special'
-                  ? 'Tv Show'
-                  : 'Series';
+            const category = rawType === 'movie' ? 'Movie' : 'Series';
             const mainTitle = String(
               item.title_english || item.title || 'Untitled Anime'
             ).trim();
@@ -1992,6 +2030,7 @@ async function buildExpressApp(): Promise<express.Express> {
             const members = Number(item.members) || 0;
             const airedProp = (item.aired as { prop?: { from?: { year?: number } } } | undefined)
               ?.prop?.from?.year;
+            const parsedYear = Number(item.year) || Number(airedProp) || 0;
 
             return {
               id,
@@ -2007,7 +2046,8 @@ async function buildExpressApp(): Promise<express.Express> {
               category,
               countryOfOrigin: 'JP',
               rating: Number(item.score) > 0 ? Number(item.score).toFixed(1) : 'N/A',
-              year: Number(item.year) || Number(airedProp) || new Date().getFullYear(),
+              year: parsedYear > 1900 ? parsedYear : 0,
+              _yearEstimated: !(parsedYear > 1900),
               seasonsCount: 1,
               episodesCount: category === 'Movie' ? 1 : epNum,
               hasUnknownEpisodeCount: category !== 'Movie' && epNum === 0,
@@ -2115,7 +2155,8 @@ async function buildExpressApp(): Promise<express.Express> {
       const mapped = rows
         .filter((item) => {
           const attr = item?.attributes;
-          return Boolean(item?.id && attr && !attr.nsfw && attr.ageRating !== 'R18');
+          const subtype = String(attr?.subtype || 'TV').toLowerCase();
+          return Boolean(item?.id && attr && !attr.nsfw && attr.ageRating !== 'R18' && subtype !== 'music');
         })
         .map((item) => {
           const attr = item.attributes!;
@@ -2125,13 +2166,14 @@ async function buildExpressApp(): Promise<express.Express> {
             attr.canonicalTitle ||
             attr.titles?.en_jp ||
             'Untitled Anime';
+          const altTitle =
+            attr.titles?.en_jp && attr.titles.en_jp !== mainTitle
+              ? attr.titles.en_jp
+              : attr.canonicalTitle && attr.canonicalTitle !== mainTitle
+                ? attr.canonicalTitle
+                : undefined;
           const subtype = String(attr.subtype || 'TV').toLowerCase();
-          const category =
-            subtype === 'movie'
-              ? 'Movie'
-              : subtype === 'ova' || subtype === 'ona' || subtype === 'special'
-                ? 'Tv Show'
-                : 'Series';
+          const category = subtype === 'movie' ? 'Movie' : 'Series';
           const poster =
             attr.posterImage?.large ||
             attr.posterImage?.original ||
@@ -2143,6 +2185,7 @@ async function buildExpressApp(): Promise<express.Express> {
           const durNum = Number(attr.episodeLength) || (category === 'Movie' ? 100 : 24);
           const synopsis = stripHtmlSummary(attr.synopsis) || 'Discovered via Kitsu.';
           const yearMatch = String(attr.startDate || '').match(/^(\d{4})/);
+          const parsedYear = yearMatch ? Number(yearMatch[1]) : 0;
           const scoreNum = Number(attr.averageRating);
           const relCats = item.relationships?.categories?.data || [];
           const genresResolved = relCats
@@ -2153,14 +2196,15 @@ async function buildExpressApp(): Promise<express.Express> {
           return {
             id,
             title: mainTitle,
-            englishTitle: attr.titles?.en_jp || attr.canonicalTitle,
+            englishTitle: altTitle,
             synonyms: Array.isArray(attr.abbreviatedTitles)
               ? attr.abbreviatedTitles
               : undefined,
             category,
             countryOfOrigin: 'JP',
             rating: Number.isFinite(scoreNum) && scoreNum > 0 ? (scoreNum / 10).toFixed(1) : 'N/A',
-            year: yearMatch ? Number(yearMatch[1]) : new Date().getFullYear(),
+            year: parsedYear > 1900 ? parsedYear : 0,
+            _yearEstimated: !(parsedYear > 1900),
             seasonsCount: 1,
             episodesCount: category === 'Movie' ? 1 : epNum,
             hasUnknownEpisodeCount: category !== 'Movie' && epNum === 0,
@@ -2248,12 +2292,7 @@ async function buildExpressApp(): Promise<express.Express> {
               : `anipm-${String(item.slug || item.id || Date.now())}`;
           const mainTitle = String(item.title || item.english_title || 'Untitled Anime').trim();
           const rawType = String(item.type || 'TV').toLowerCase();
-          const category =
-            rawType === 'movie'
-              ? 'Movie'
-              : rawType === 'ova' || rawType === 'ona' || rawType === 'special'
-                ? 'Tv Show'
-                : 'Series';
+          const category = rawType === 'movie' ? 'Movie' : 'Series';
           const epObj = item.episodes as { total?: number; sub?: number; dub?: number } | number | undefined;
           const epRaw =
             typeof epObj === 'number'
@@ -2282,8 +2321,8 @@ async function buildExpressApp(): Promise<express.Express> {
             category,
             countryOfOrigin: 'JP',
             rating: Number.isFinite(parsedScore) && parsedScore > 0 ? parsedScore.toFixed(1) : 'N/A',
-            year: parsedYear || new Date().getFullYear(),
-            _yearEstimated: !parsedYear,
+            year: parsedYear > 1900 ? parsedYear : 0,
+            _yearEstimated: !(parsedYear > 1900),
             seasonsCount: 1,
             episodesCount: category === 'Movie' ? 1 : epNum,
             hasUnknownEpisodeCount: category !== 'Movie' && epNum === 0,
@@ -2353,7 +2392,11 @@ async function buildExpressApp(): Promise<express.Express> {
       res.json({ source: 'Kitsu', results: [] });
       return;
     }
-    const results = await searchKitsuServer(query, genre);
+    const results = (await searchKitsuServer(query, genre)).map((row) => {
+      const copy = { ...row };
+      delete copy._yearEstimated;
+      return copy;
+    });
     res.setHeader('Cache-Control', 'public, max-age=120');
     res.json({ source: 'Kitsu', results });
   });
@@ -2455,6 +2498,423 @@ async function buildExpressApp(): Promise<express.Express> {
     }
   });
 
+  // Unified high-speed cached sync endpoints (Edge-cached on Vercel + stale-fallback + in-flight dedupe)
+  const syncStaleStore = new Map<string, { freshUntil: number; staleUntil: number; payload: unknown }>();
+  const syncInFlight = new Map<string, Promise<unknown>>();
+
+  const LEAN_SYNC_MEDIA_FIELDS = `
+    id
+    idMal
+    title {
+      romaji
+      english
+      native
+    }
+    coverImage {
+      extraLarge
+      large
+    }
+    bannerImage
+    averageScore
+    popularity
+    genres
+    tags {
+      name
+      rank
+    }
+    seasonYear
+    startDate {
+      year
+    }
+    description(asHtml: false)
+    episodes
+    status
+    nextAiringEpisode {
+      episode
+    }
+    duration
+    format
+    countryOfOrigin
+    synonyms
+  `;
+
+  async function runServerAniListGraphQL<T>(
+    query: string,
+    variables: Record<string, unknown> = {},
+    timeoutMs = 4500
+  ): Promise<T | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const upstream = await fetch(ANILIST_GRAPHQL_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
+        signal: controller.signal,
+      });
+      if (!upstream.ok) return null;
+      const json = (await upstream.json().catch(() => null)) as { data?: T } | null;
+      return json?.data ?? null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function runDeduplicatedSync<T>(
+    key: string,
+    freshTtlMs: number,
+    staleTtlMs: number,
+    fetcher: () => Promise<T | null>
+  ): Promise<T | null> {
+    const now = Date.now();
+    const cached = syncStaleStore.get(key);
+    if (cached && cached.freshUntil > now) {
+      return cached.payload as T;
+    }
+
+    const pending = syncInFlight.get(key);
+    if (pending) {
+      return (await pending) as T | null;
+    }
+
+    const task = (async () => {
+      try {
+        const result = await fetcher();
+        if (result !== null) {
+          if (syncStaleStore.size > 60) syncStaleStore.clear();
+          syncStaleStore.set(key, {
+            freshUntil: Date.now() + freshTtlMs,
+            staleUntil: Date.now() + staleTtlMs,
+            payload: result,
+          });
+          return result;
+        }
+        if (cached && cached.staleUntil > Date.now()) {
+          return cached.payload as T;
+        }
+        return null;
+      } catch {
+        if (cached && cached.staleUntil > Date.now()) {
+          return cached.payload as T;
+        }
+        return null;
+      } finally {
+        syncInFlight.delete(key);
+      }
+    })();
+
+    syncInFlight.set(key, task);
+    return task;
+  }
+
+  app.get('/api/sync/home-shelves', async (req: Request, res: Response) => {
+    const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim() : 'Series';
+    const category = rawCategory === 'Movie' ? 'Movie' : 'Series';
+    const formats = category === 'Movie' ? ['MOVIE'] : ['TV', 'ONA'];
+    const minTopPop = category === 'Movie' ? 1500 : 3000;
+
+    const payload = await runDeduplicatedSync(
+      `sync:home-shelves:v2:${category}`,
+      3 * 60_000,
+      30 * 60_000,
+      async () => {
+        const query = `
+          query ($formats: [MediaFormat], $minTopPop: Int) {
+            trending: Page(page: 1, perPage: 20) {
+              media(sort: TRENDING_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+            recentlyAdded: Page(page: 1, perPage: 20) {
+              media(sort: [START_DATE_DESC, ID_DESC], type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+            popular: Page(page: 1, perPage: 20) {
+              media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+            top: Page(page: 1, perPage: 20) {
+              media(sort: SCORE_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], popularity_greater: $minTopPop, isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+            action: Page(page: 1, perPage: 20) {
+              media(sort: POPULARITY_DESC, type: ANIME, format_in: $formats, status_in: [RELEASING, FINISHED], genre: "Action", isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+          }
+        `;
+        const data = await runServerAniListGraphQL<{
+          trending?: { media?: unknown[] };
+          recentlyAdded?: { media?: unknown[] };
+          popular?: { media?: unknown[] };
+          top?: { media?: unknown[] };
+          action?: { media?: unknown[] };
+        }>(query, { formats, minTopPop }, 4500);
+
+        if (!data?.trending?.media?.length) return null;
+        return {
+          source: 'AniList',
+          trending: data.trending.media ?? [],
+          recentlyAdded: data.recentlyAdded?.media ?? [],
+          popular: data.popular?.media ?? [],
+          top: data.top?.media ?? [],
+          action: data.action?.media ?? [],
+        };
+      }
+    );
+
+    if (!payload) {
+      res.status(503).json({ error: 'Home shelves upstream temporarily unavailable' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180, stale-while-revalidate=600');
+    res.json(payload);
+  });
+
+  app.get('/api/sync/live-episodes', async (_req: Request, res: Response) => {
+    const payload = await runDeduplicatedSync(
+      'sync:live-episodes',
+      2 * 60_000,
+      15 * 60_000,
+      async () => {
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const query = `
+          query ($now: Int) {
+            recentlyAired: Page(page: 1, perPage: 20) {
+              airingSchedules(sort: TIME_DESC, airingAt_lesser: $now) {
+                id
+                airingAt
+                timeUntilAiring
+                episode
+                media {
+                  isAdult
+                  ${LEAN_SYNC_MEDIA_FIELDS}
+                }
+              }
+            }
+            airingSoon: Page(page: 1, perPage: 10) {
+              airingSchedules(sort: TIME, airingAt_greater: $now) {
+                id
+                airingAt
+                timeUntilAiring
+                episode
+                media {
+                  isAdult
+                  ${LEAN_SYNC_MEDIA_FIELDS}
+                }
+              }
+            }
+          }
+        `;
+        const data = await runServerAniListGraphQL<{
+          recentlyAired?: { airingSchedules?: unknown[] };
+          airingSoon?: { airingSchedules?: unknown[] };
+        }>(query, { now: nowSeconds }, 4200);
+        if (!data) return null;
+        return {
+          source: 'AniList',
+          recentlyAired: data.recentlyAired?.airingSchedules ?? [],
+          airingSoon: data.airingSoon?.airingSchedules ?? [],
+        };
+      }
+    );
+
+    if (!payload) {
+      res.status(503).json({ error: 'Live episodes upstream temporarily unavailable' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
+    res.json(payload);
+  });
+
+  app.get('/api/sync/catalogue', async (_req: Request, res: Response) => {
+    const payload = await runDeduplicatedSync(
+      'sync:catalogue:v2:top300',
+      15 * 60_000,
+      6 * 60 * 60_000,
+      async () => {
+        const query = `
+          query ($page: Int, $perPage: Int) {
+            Page(page: $page, perPage: $perPage) {
+              media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA, SPECIAL], status_in: [RELEASING, FINISHED], sort: POPULARITY_DESC, isAdult: false) {
+                ${LEAN_SYNC_MEDIA_FIELDS}
+              }
+            }
+          }
+        `;
+        const pages = [1, 2, 3, 4, 5, 6];
+        const settled = await Promise.allSettled(
+          pages.map((page) =>
+            runServerAniListGraphQL<{
+              Page?: { media?: Array<Record<string, unknown>> };
+            }>(query, { page, perPage: 50 }, 4500)
+          )
+        );
+        const deduped: Array<Record<string, unknown>> = [];
+        const seenIds = new Set<number>();
+        for (const outcome of settled) {
+          if (outcome.status !== 'fulfilled' || !outcome.value?.Page?.media) continue;
+          for (const entry of outcome.value.Page.media) {
+            const numId = Number(entry.id);
+            if (!numId || seenIds.has(numId)) continue;
+            seenIds.add(numId);
+            deduped.push(entry);
+          }
+        }
+        if (deduped.length === 0) return null;
+        return {
+          source: 'AniList',
+          mediaList: deduped,
+        };
+      }
+    );
+
+    if (!payload) {
+      res.status(503).json({ error: 'Catalogue upstream temporarily unavailable' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=180, s-maxage=600, stale-while-revalidate=3600');
+    res.json(payload);
+  });
+
+  app.get('/api/sync/schedule', async (_req: Request, res: Response) => {
+    const payload = await runDeduplicatedSync(
+      'sync:unified:schedule',
+      3 * 60_000,
+      30 * 60_000,
+      async () => {
+        const now = new Date();
+        const day = now.getDay();
+        const diffToMonday = day === 0 ? -6 : 1 - day;
+        const monday = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + diffToMonday,
+          0,
+          0,
+          0,
+          0
+        );
+        const startSec = Math.floor(monday.getTime() / 1000) - 86400;
+        const endSec = startSec + 9 * 86400;
+
+        const scheduleQuery = `
+          query ($page: Int, $start: Int, $end: Int) {
+            Page(page: $page, perPage: 50) {
+              airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+                id
+                airingAt
+                timeUntilAiring
+                episode
+                media {
+                  isAdult
+                  ${LEAN_SYNC_MEDIA_FIELDS}
+                }
+              }
+            }
+          }
+        `;
+
+        const [aniPagesOutcome, kitsuPagesOutcome, jikanOutcome] = await Promise.allSettled([
+          Promise.allSettled([1, 2, 3].map((page) =>
+            runServerAniListGraphQL<{
+              Page?: { airingSchedules?: unknown[] };
+            }>(scheduleQuery, { page, start: startSec, end: endSec }, 3500)
+          )),
+          Promise.allSettled([0, 20].map(async (offset) => {
+            const c = new AbortController();
+            const t = setTimeout(() => c.abort(), 3200);
+            try {
+              const r = await fetch(
+                `https://kitsu.io/api/edge/anime?filter[status]=current&sort=-userCount&page[limit]=20&page[offset]=${offset}&include=mappings`,
+                {
+                  headers: { Accept: 'application/vnd.api+json, application/json' },
+                  signal: c.signal,
+                }
+              );
+              if (!r.ok) return { data: [], included: [] };
+              const j = (await r.json()) as { data?: unknown[]; included?: unknown[] };
+              return {
+                data: Array.isArray(j.data) ? j.data : [],
+                included: Array.isArray(j.included) ? j.included : [],
+              };
+            } finally {
+              clearTimeout(t);
+            }
+          })),
+          (async () => {
+            if (Date.now() < jikanSearchCooldownUntil) return [];
+            const c = new AbortController();
+            const t = setTimeout(() => c.abort(), 2800);
+            try {
+              const r = await fetch('https://api.jikan.moe/v4/schedules?sfw=true&limit=25', {
+                headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (compatible; BURG/1.0)' },
+                signal: c.signal,
+              });
+              if (!r.ok) {
+                if (r.status >= 500 || r.status === 429) {
+                  jikanSearchCooldownUntil = Date.now() + 60_000;
+                }
+                return [];
+              }
+              const j = (await r.json()) as { data?: unknown[] };
+              return Array.isArray(j.data) ? j.data : [];
+            } catch {
+              return [];
+            } finally {
+              clearTimeout(t);
+            }
+          })(),
+        ]);
+
+        const anilistSchedules: unknown[] = [];
+        if (aniPagesOutcome.status === 'fulfilled') {
+          for (const p of aniPagesOutcome.value) {
+            if (p.status === 'fulfilled' && Array.isArray(p.value?.Page?.airingSchedules)) {
+              anilistSchedules.push(...p.value.Page.airingSchedules);
+            }
+          }
+        }
+
+        const kitsuPages: Array<{ data: unknown[]; included: unknown[] }> = [];
+        if (kitsuPagesOutcome.status === 'fulfilled') {
+          for (const p of kitsuPagesOutcome.value) {
+            if (p.status === 'fulfilled' && p.value.data.length > 0) {
+              kitsuPages.push(p.value);
+            }
+          }
+        }
+
+        const jikanRows = jikanOutcome.status === 'fulfilled' ? jikanOutcome.value : [];
+        if (anilistSchedules.length === 0 && kitsuPages.length === 0 && jikanRows.length === 0) {
+          return null;
+        }
+
+        return {
+          anilistSchedules,
+          kitsuPages,
+          jikanRows,
+        };
+      }
+    );
+
+    if (!payload) {
+      res.status(503).json({ error: 'Schedule upstream temporarily unavailable' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180, stale-while-revalidate=600');
+    res.json(payload);
+  });
+
   app.get('/api/anime/search', async (req: Request, res: Response) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const genre = typeof req.query.genre === 'string' ? req.query.genre.trim() : 'All';
@@ -2526,21 +2986,27 @@ async function buildExpressApp(): Promise<express.Express> {
 
     const registerItem = (rawItem: Record<string, unknown>) => {
       const item = { ...rawItem };
-      const id = String(item.id || '');
+      const rawId = String(item.id || '');
+      const id = /^\d+$/.test(rawId) ? `anilist-${rawId}` : rawId;
+      item.id = id;
       const malId = Number(item.malId);
-      const year = String(item.year || '');
+      const numYear = Number(item.year) || 0;
+      const year = numYear > 1900 && !item._yearEstimated ? String(numYear) : '';
+      const cat = String(item.category || 'Series');
       const tKey = normalizeTitleKey(String(item.title || ''));
       const engKey = normalizeTitleKey(String(item.englishTitle || ''));
-      const tYearKey = tKey && !item._yearEstimated ? `${tKey}::${year}` : '';
-      const engYearKey = engKey && !item._yearEstimated ? `${engKey}::${year}` : '';
+      const tYearKey = tKey && year ? `${tKey}::${year}::${cat}` : '';
+      const engYearKey = engKey && year ? `${engKey}::${year}::${cat}` : '';
+      const tCatKey = tKey ? `${tKey}::${cat}` : '';
+      const engCatKey = engKey ? `${engKey}::${cat}` : '';
 
       const dup =
         (id ? seenById.get(id) : undefined) ||
         (malId > 0 ? seenByMalId.get(malId) : undefined) ||
         (tYearKey ? seenByTitleYear.get(tYearKey) : undefined) ||
         (engYearKey ? seenByTitleYear.get(engYearKey) : undefined) ||
-        (Boolean(item._yearEstimated) && tKey ? seenByTitle.get(tKey) : undefined) ||
-        (Boolean(item._yearEstimated) && engKey ? seenByTitle.get(engKey) : undefined);
+        (Boolean(item._yearEstimated || !year) && tCatKey ? seenByTitle.get(tCatKey) : undefined) ||
+        (Boolean(item._yearEstimated || !year) && engCatKey ? seenByTitle.get(engCatKey) : undefined);
 
       if (dup) {
         enrichExistingItem(dup, item);
@@ -2551,8 +3017,8 @@ async function buildExpressApp(): Promise<express.Express> {
       if (malId > 0) seenByMalId.set(malId, item);
       if (tYearKey) seenByTitleYear.set(tYearKey, item);
       if (engYearKey) seenByTitleYear.set(engYearKey, item);
-      if (tKey && !seenByTitle.has(tKey)) seenByTitle.set(tKey, item);
-      if (engKey && !seenByTitle.has(engKey)) seenByTitle.set(engKey, item);
+      if (tCatKey && !seenByTitle.has(tCatKey)) seenByTitle.set(tCatKey, item);
+      if (engCatKey && !seenByTitle.has(engCatKey)) seenByTitle.set(engCatKey, item);
       merged.push(item);
     };
 
@@ -2900,12 +3366,7 @@ async function buildExpressApp(): Promise<express.Express> {
     }
 
     const format = String(aniMedia?.format || jikanRow?.type || kitsuAttr.subtype || 'TV').toUpperCase();
-    const category =
-      format === 'MOVIE'
-        ? 'Movie'
-        : format === 'TV_SHORT' || format === 'SPECIAL' || format === 'OVA' || format === 'ONA'
-          ? 'Tv Show'
-          : 'Series';
+    const category = format === 'MOVIE' ? 'Movie' : 'Series';
 
     const mainTitle = String(
       aniTitleObj.english ||
@@ -3295,29 +3756,6 @@ async function buildExpressApp(): Promise<express.Express> {
         ? 'dub'
         : 'sub');
 
-    const buildFallbackSubtitles = () => [
-      {
-        lang: subLang,
-        url: `/api/subtitles.vtt?animeId=${encodeURIComponent(animeId)}&episode=${episodeNum}&lang=${encodeURIComponent(subLang)}`,
-      },
-      {
-        lang: 'English',
-        url: `/api/subtitles.vtt?animeId=${encodeURIComponent(animeId)}&episode=${episodeNum}&lang=English`,
-      },
-      {
-        lang: 'Japanese',
-        url: `/api/subtitles.vtt?animeId=${encodeURIComponent(animeId)}&episode=${episodeNum}&lang=Japanese`,
-      },
-      {
-        lang: 'Hindi',
-        url: `/api/subtitles.vtt?animeId=${encodeURIComponent(animeId)}&episode=${episodeNum}&lang=Hindi`,
-      },
-      {
-        lang: 'Spanish',
-        url: `/api/subtitles.vtt?animeId=${encodeURIComponent(animeId)}&episode=${episodeNum}&lang=Spanish`,
-      },
-    ];
-
     const requestedAudioTrackId =
       typeof req.query.audioTrackId === 'string' ? req.query.audioTrackId.trim() : '';
     const requestedAudioName =
@@ -3328,6 +3766,9 @@ async function buildExpressApp(): Promise<express.Express> {
     const isHiAnimeServerRequest =
       normalizedServer === 'hianime-server' ||
       normalizedServer === 'hianime' ||
+      normalizedServer === 'server2' ||
+      normalizedServer === 'server-2' ||
+      normalizedServer === 'burg server 2' ||
       normalizedServer.includes('hianime');
 
     if (isHiAnimeServerRequest) {
@@ -3355,16 +3796,74 @@ async function buildExpressApp(): Promise<express.Express> {
           });
 
           if (!extResult && audioMode === 'dub') {
-            const subExt = await resolveExternalHiAnimeStream({
-              anilistId: targetId,
-              episodeNumber: episodeNum,
-              audioMode: 'sub',
-              titleHint: titleHintQuery,
-            });
-            if (subExt) {
-              extResult = subExt;
-              actualAudioMode = 'sub';
-              dubConfirmedUnavailable = true;
+            // Try Anivexa dub nodes before falling back to sub
+            const anivexaDub = /^\d+$/.test(targetId)
+              ? await resolveAnivexaHlsStream(targetId, episodeNum, 'dub', [
+                  'anikoto',
+                  'reanime',
+                  'anipm',
+                  'anizone',
+                  'kaa',
+                  'animegg',
+                ])
+              : null;
+            if (anivexaDub) {
+              let hiSubs: Array<{ lang: string; url: string; source?: string }> =
+                anivexaDub.subtitles.map((s) => ({
+                  ...s,
+                  source: 'BURG',
+                }));
+              if (hiSubs.length > 0) {
+                recordSharedSubtitles(targetId, episodeNum, hiSubs, 'BURG');
+              }
+              hiSubs = await ensureOpenSubtitlesAttached({
+                anilistId: targetId,
+                episodeNum,
+                subs: hiSubs,
+                preferredLang: subLang,
+                titleHint: titleHintQuery,
+                skipProvider: anivexaDub.provider,
+                openSubtitlesOnly: true,
+                nonBlocking: true,
+              });
+              const verifiedAudioTracks = mergeVerifiedAudioTracks(
+                anivexaDub.audioTracks || [],
+                true,
+                true
+              );
+              const activeAudioTrack =
+                verifiedAudioTracks.find((t) => t.langCode === 'en') ||
+                verifiedAudioTracks[0] ||
+                null;
+              const hiDubResult = {
+                status: 200 as const,
+                payload: {
+                  server: 'hianime-server',
+                  provider: 'burg-server-2',
+                  latencyMs: anivexaDub.latencyMs,
+                  manifestPrewarmed: true,
+                  dohProvider,
+                  videoUrl: anivexaDub.proxiedUrl,
+                  sources: [
+                    { quality: '1080p', url: anivexaDub.proxiedUrl },
+                    { quality: '720p', url: anivexaDub.proxiedUrl },
+                    { quality: '480p', url: anivexaDub.proxiedUrl },
+                  ],
+                  subtitles: hiSubs,
+                  audioTracks: verifiedAudioTracks,
+                  activeAudio: activeAudioTrack,
+                  hasHindiDub: verifiedAudioTracks.some(
+                    (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                  ),
+                  ...(anivexaDub.intro ? { intro: anivexaDub.intro } : {}),
+                  ...(anivexaDub.outro ? { outro: anivexaDub.outro } : {}),
+                },
+              };
+              resolvedWatchCache.set(hiCacheKey, {
+                expiresAt: Date.now() + 180_000,
+                result: hiDubResult,
+              });
+              return hiDubResult;
             }
           }
 
@@ -3379,10 +3878,10 @@ async function buildExpressApp(): Promise<express.Express> {
                 extResult.subtitles.map((s) => ({
                   lang: s.lang,
                   url: buildSubProxyUrl(s.url, s.referer || extResult.referer),
-                  source: 'HiAnime',
+                  source: 'BURG',
                 }));
               if (hiSubs.length > 0 && resolvedAniListId) {
-                recordSharedSubtitles(resolvedAniListId, episodeNum, hiSubs, 'HiAnime');
+                recordSharedSubtitles(resolvedAniListId, episodeNum, hiSubs, 'BURG');
               }
               hiSubs = await ensureOpenSubtitlesAttached({
                 anilistId: resolvedAniListId || targetId,
@@ -3391,6 +3890,7 @@ async function buildExpressApp(): Promise<express.Express> {
                 preferredLang: subLang,
                 titleHint: titleHintQuery,
                 openSubtitlesOnly: true,
+                nonBlocking: true,
               });
               const subAvail = actualAudioMode === 'sub' ? true : extResult.hasSub;
               const dubAvail = dubConfirmedUnavailable
@@ -3419,7 +3919,7 @@ async function buildExpressApp(): Promise<express.Express> {
                 status: 200 as const,
                 payload: {
                   server: 'hianime-server',
-                  provider: 'hianime-api',
+                  provider: 'burg-server-2',
                   latencyMs: extResult.latencyMs,
                   manifestPrewarmed: true,
                   dohProvider,
@@ -3429,7 +3929,7 @@ async function buildExpressApp(): Promise<express.Express> {
                     { quality: '720p', url: proxiedUrl },
                     { quality: '480p', url: proxiedUrl },
                   ],
-                  subtitles: hiSubs.length > 0 ? hiSubs : buildFallbackSubtitles(),
+                  subtitles: hiSubs,
                   audioTracks: verifiedAudioTracks,
                   activeAudio: activeAudioTrack,
                   hasHindiDub,
@@ -3446,28 +3946,90 @@ async function buildExpressApp(): Promise<express.Express> {
             }
           }
 
-          // Built-in HiAnime resolver (strictly HiAnime/anikoto only — never overlap other servers)
+          // Primary + automatic failover across BURG native nodes
+          const hiFallbackQueue = ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'];
           actualAudioMode = audioMode;
           dubConfirmedUnavailable = false;
           let builtInResult = /^\d+$/.test(targetId)
-            ? await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, ['anikoto'])
+            ? await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, hiFallbackQueue)
             : null;
+          if (!builtInResult && audioMode === 'dub') {
+            const subExt = await resolveExternalHiAnimeStream({
+              anilistId: targetId,
+              episodeNumber: episodeNum,
+              audioMode: 'sub',
+              titleHint: titleHintQuery,
+            });
+            if (subExt) {
+              const probe = await verifyAndPrewarmStreamCandidate(subExt.streamUrl, subExt.referer);
+              if (probe.ok) {
+                const proxiedUrl = buildHlsProxyUrl(subExt.streamUrl, subExt.referer);
+                let hiSubs: Array<{ lang: string; url: string; source?: string }> =
+                  subExt.subtitles.map((s) => ({
+                    lang: s.lang,
+                    url: buildSubProxyUrl(s.url, s.referer || subExt.referer),
+                    source: 'BURG',
+                  }));
+                hiSubs = await ensureOpenSubtitlesAttached({
+                  anilistId: resolvedAniListId || targetId,
+                  episodeNum,
+                  subs: hiSubs,
+                  preferredLang: subLang,
+                  titleHint: titleHintQuery,
+                  openSubtitlesOnly: true,
+                  nonBlocking: true,
+                });
+                const verifiedAudioTracks = mergeVerifiedAudioTracks(probe.audioTracks, true, false);
+                const hiSubExtResult = {
+                  status: 200 as const,
+                  payload: {
+                    server: 'hianime-server',
+                    provider: 'burg-server-2',
+                    latencyMs: subExt.latencyMs,
+                    manifestPrewarmed: true,
+                    dohProvider,
+                    videoUrl: proxiedUrl,
+                    sources: [
+                      { quality: '1080p', url: proxiedUrl },
+                      { quality: '720p', url: proxiedUrl },
+                      { quality: '480p', url: proxiedUrl },
+                    ],
+                    subtitles: hiSubs,
+                    audioTracks: verifiedAudioTracks,
+                    activeAudio: verifiedAudioTracks[0] || null,
+                    hasHindiDub: false,
+                    audioModeFallback: 'sub',
+                    ...(subExt.intro ? { intro: subExt.intro } : {}),
+                    ...(subExt.outro ? { outro: subExt.outro } : {}),
+                  },
+                };
+                resolvedWatchCache.set(hiCacheKey, {
+                  expiresAt: Date.now() + 180_000,
+                  result: hiSubExtResult,
+                });
+                return hiSubExtResult;
+              }
+            }
+          }
           if (!builtInResult && audioMode === 'dub' && /^\d+$/.test(targetId)) {
             dubConfirmedUnavailable = true;
             actualAudioMode = 'sub';
-            builtInResult = await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', [
-              'anikoto',
-            ]);
+            builtInResult = await resolveAnivexaHlsStream(
+              targetId,
+              episodeNum,
+              'sub',
+              hiFallbackQueue
+            );
           }
 
           if (builtInResult) {
             let hiSubs: Array<{ lang: string; url: string; source?: string }> =
               builtInResult.subtitles.map((s) => ({
                 ...s,
-                source: 'HiAnime',
+                source: 'BURG',
               }));
             if (hiSubs.length > 0) {
-              recordSharedSubtitles(targetId, episodeNum, hiSubs, 'HiAnime');
+              recordSharedSubtitles(targetId, episodeNum, hiSubs, 'BURG');
             }
             const workerPromise = getAnivexaWorker().catch(() => null);
             const otherMode: 'sub' | 'dub' = actualAudioMode === 'sub' ? 'dub' : 'sub';
@@ -3480,6 +4042,7 @@ async function buildExpressApp(): Promise<express.Express> {
                 titleHint: titleHintQuery,
                 skipProvider: builtInResult.provider,
                 openSubtitlesOnly: true,
+                nonBlocking: true,
               }),
               dubConfirmedUnavailable
                 ? Promise.resolve(false)
@@ -3487,7 +4050,7 @@ async function buildExpressApp(): Promise<express.Express> {
                     worker
                       ? hasAnivexaAudioMode(
                           worker,
-                          ['anikoto'],
+                          hiFallbackQueue,
                           targetId,
                           episodeNum,
                           otherMode,
@@ -3521,7 +4084,7 @@ async function buildExpressApp(): Promise<express.Express> {
               status: 200 as const,
               payload: {
                 server: 'hianime-server',
-                provider: 'hianime',
+                provider: 'burg-server-2',
                 latencyMs: builtInResult.latencyMs,
                 manifestPrewarmed: true,
                 dohProvider,
@@ -3531,7 +4094,7 @@ async function buildExpressApp(): Promise<express.Express> {
                   { quality: '720p', url: builtInResult.proxiedUrl },
                   { quality: '480p', url: builtInResult.proxiedUrl },
                 ],
-                subtitles: hiSubs.length > 0 ? hiSubs : buildFallbackSubtitles(),
+                subtitles: hiSubs,
                 audioTracks: verifiedAudioTracks,
                 activeAudio: activeAudioTrack,
                 hasHindiDub,
@@ -3548,12 +4111,12 @@ async function buildExpressApp(): Promise<express.Express> {
           }
 
           return {
-            error: `HiAnime stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
+            error: `BURG Server 2 stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
             status: 502 as const,
           };
         } catch (err) {
           return {
-            error: (err as Error)?.message || 'HiAnime resolution failed',
+            error: (err as Error)?.message || 'BURG Server 2 resolution failed',
             status: 502 as const,
           };
         }
@@ -3573,7 +4136,10 @@ async function buildExpressApp(): Promise<express.Express> {
     const isAnimeEmbedRequest =
       normalizedServer === 'animeembed-server' ||
       normalizedServer === 'animeembed' ||
-      normalizedServer === 'animeembed.com';
+      normalizedServer === 'animeembed.com' ||
+      normalizedServer === 'server4' ||
+      normalizedServer === 'server-4' ||
+      normalizedServer === 'burg server 4';
 
     if (isAnimeEmbedRequest) {
       const targetId = resolvedAniListId || animeId;
@@ -3608,10 +4174,10 @@ async function buildExpressApp(): Promise<express.Express> {
                 aeResolved.stream.subtitles.map((s) => ({
                   lang: s.lang,
                   url: buildSubProxyUrl(s.url, s.referer),
-                  source: 'AnimeEmbed',
+                  source: 'BURG',
                 }));
               if (aeSubs.length > 0 && resolvedAniListId) {
-                recordSharedSubtitles(resolvedAniListId, episodeNum, aeSubs, 'AnimeEmbed');
+                recordSharedSubtitles(resolvedAniListId, episodeNum, aeSubs, 'BURG');
               }
               aeSubs = await ensureOpenSubtitlesAttached({
                 anilistId: resolvedAniListId || targetId,
@@ -3620,6 +4186,7 @@ async function buildExpressApp(): Promise<express.Express> {
                 preferredLang: subLang,
                 titleHint: titleHintQuery,
                 openSubtitlesOnly: true,
+                nonBlocking: true,
               });
 
               const verifiedAudioTracks = mergeVerifiedAudioTracks(
@@ -3639,7 +4206,7 @@ async function buildExpressApp(): Promise<express.Express> {
                 status: 200 as const,
                 payload: {
                   server: 'animeembed-server',
-                  provider: 'animeembed',
+                  provider: 'burg-server-4',
                   latencyMs: aeResolved.stream.latencyMs,
                   manifestPrewarmed: true,
                   dohProvider,
@@ -3649,7 +4216,7 @@ async function buildExpressApp(): Promise<express.Express> {
                     { quality: '720p', url: proxiedUrl },
                     { quality: '480p', url: proxiedUrl },
                   ],
-                  subtitles: aeSubs.length > 0 ? aeSubs : buildFallbackSubtitles(),
+                  subtitles: aeSubs,
                   audioTracks: verifiedAudioTracks,
                   activeAudio: activeAudioTrack,
                   hasHindiDub: verifiedAudioTracks.some(
@@ -3668,13 +4235,113 @@ async function buildExpressApp(): Promise<express.Express> {
             }
           }
 
+          // Failover across verified BURG native providers (kaa / animegg / reanime / anikoto / anipm / anizone)
+          if (/^\d+$/.test(targetId)) {
+            const aeFallbackQueue = ['kaa', 'animegg', 'reanime', 'anikoto', 'anipm', 'anizone'];
+            let fallbackMode: 'sub' | 'dub' = audioMode;
+            let dubFallbackUsed = false;
+            let anivexaAe = await resolveAnivexaHlsStream(
+              targetId,
+              episodeNum,
+              audioMode,
+              aeFallbackQueue
+            );
+            if (!anivexaAe && audioMode === 'dub') {
+              dubFallbackUsed = true;
+              fallbackMode = 'sub';
+              anivexaAe = await resolveAnivexaHlsStream(
+                targetId,
+                episodeNum,
+                'sub',
+                aeFallbackQueue
+              );
+            }
+            if (anivexaAe) {
+              let aeSubs: Array<{ lang: string; url: string; source?: string }> =
+                anivexaAe.subtitles.map((s) => ({
+                  ...s,
+                  source: 'BURG',
+                }));
+              if (aeSubs.length > 0) {
+                recordSharedSubtitles(targetId, episodeNum, aeSubs, 'BURG');
+              }
+              aeSubs = await ensureOpenSubtitlesAttached({
+                anilistId: targetId,
+                episodeNum,
+                subs: aeSubs,
+                preferredLang: subLang,
+                titleHint: titleHintQuery,
+                skipProvider: anivexaAe.provider,
+                openSubtitlesOnly: true,
+                nonBlocking: true,
+              });
+              const worker = await getAnivexaWorker().catch(() => null);
+              const otherMode: 'sub' | 'dub' = fallbackMode === 'sub' ? 'dub' : 'sub';
+              const otherModeAvail =
+                dubFallbackUsed || !worker
+                  ? false
+                  : await hasAnivexaAudioMode(
+                      worker,
+                      aeFallbackQueue,
+                      targetId,
+                      episodeNum,
+                      otherMode,
+                      1100,
+                      true
+                    );
+              const subAvail = fallbackMode === 'sub' ? true : otherModeAvail;
+              const dubAvail = fallbackMode === 'dub' ? true : otherModeAvail;
+              const verifiedAudioTracks = mergeVerifiedAudioTracks(
+                anivexaAe.audioTracks || [],
+                subAvail,
+                dubAvail
+              );
+              const activeAudioTrack =
+                verifiedAudioTracks.find((t) =>
+                  fallbackMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
+                ) ||
+                verifiedAudioTracks[0] ||
+                null;
+              const aeFallbackResult = {
+                status: 200 as const,
+                payload: {
+                  server: 'animeembed-server',
+                  provider: 'burg-server-4',
+                  latencyMs: anivexaAe.latencyMs,
+                  manifestPrewarmed: true,
+                  dohProvider,
+                  videoUrl: anivexaAe.proxiedUrl,
+                  sources: [
+                    { quality: '1080p', url: anivexaAe.proxiedUrl },
+                    { quality: '720p', url: anivexaAe.proxiedUrl },
+                    { quality: '480p', url: anivexaAe.proxiedUrl },
+                  ],
+                  subtitles: aeSubs,
+                  audioTracks: verifiedAudioTracks,
+                  activeAudio: activeAudioTrack,
+                  hasHindiDub: verifiedAudioTracks.some(
+                    (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                  ),
+                  ...(dubFallbackUsed ? { audioModeFallback: 'sub' } : {}),
+                  ...(anivexaAe.intro ? { intro: anivexaAe.intro } : {}),
+                  ...(anivexaAe.outro ? { outro: anivexaAe.outro } : {}),
+                },
+              };
+              resolvedWatchCache.set(aeCacheKey, {
+                expiresAt: Date.now() + 180_000,
+                result: aeFallbackResult,
+              });
+              return aeFallbackResult;
+            }
+          }
+
           return {
-            error: `AnimeEmbed stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
+            error: `BURG Server 4 stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
             status: 502 as const,
           };
         } catch (err) {
           return {
-            error: (err as Error)?.message || 'AnimeEmbed resolution failed',
+            error: (err as Error)?.message || 'BURG Server 4 resolution failed',
             status: 502 as const,
           };
         }
@@ -3690,7 +4357,10 @@ async function buildExpressApp(): Promise<express.Express> {
       normalizedServer === 'aniembed-se-server' ||
       normalizedServer === 'aniembed-se' ||
       normalizedServer === 'aniembedse' ||
-      normalizedServer === 'aniembed.se';
+      normalizedServer === 'aniembed.se' ||
+      normalizedServer === 'server5' ||
+      normalizedServer === 'server-5' ||
+      normalizedServer === 'burg server 5';
 
     if (isAniembedSeRequest) {
       const targetId = resolvedAniListId || animeId;
@@ -3706,169 +4376,236 @@ async function buildExpressApp(): Promise<express.Express> {
 
       const sePromise = (async () => {
         try {
-          const seResolved = await resolveAniembedSeStream({
-            anilistId: targetId,
-            episodeNumber: episodeNum,
-            audioMode,
-          });
-          if (seResolved.stream) {
+          const seBackupQueue = ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'];
+          const runPrimarySe = async () => {
+            const seResolved = await resolveAniembedSeStream({
+              anilistId: targetId,
+              episodeNumber: episodeNum,
+              audioMode,
+            });
+            if (!seResolved.stream) return null;
             const probe = await verifyAndPrewarmStreamCandidate(
               seResolved.stream.streamUrl,
               seResolved.stream.referer
             );
-            if (probe.ok) {
-              const proxiedUrl = buildHlsProxyUrl(
-                seResolved.stream.streamUrl,
-                seResolved.stream.referer
-              );
-              let seSubs: Array<{ lang: string; url: string; source?: string }> =
-                seResolved.stream.subtitles.map((s) => ({
-                  lang: s.lang,
-                  url: buildSubProxyUrl(s.url, s.referer),
-                  source: 'Aniembed.se',
-                }));
-              if (seSubs.length > 0 && resolvedAniListId) {
-                recordSharedSubtitles(resolvedAniListId, episodeNum, seSubs, 'Aniembed.se');
-              }
-              seSubs = await ensureOpenSubtitlesAttached({
-                anilistId: resolvedAniListId || targetId,
-                episodeNum,
-                subs: seSubs,
-                preferredLang: subLang,
-                titleHint: titleHintQuery,
-                openSubtitlesOnly: true,
-              });
+            if (!probe.ok) return null;
 
-              const verifiedAudioTracks = mergeVerifiedAudioTracks(
-                probe.audioTracks,
-                seResolved.hasSub,
-                seResolved.hasDub
-              );
-              const actualMode = seResolved.stream.audioMode;
-              const activeAudioTrack =
-                verifiedAudioTracks.find((t) =>
-                  actualMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
-                ) ||
-                verifiedAudioTracks[0] ||
-                null;
-
-              const seResult = {
-                status: 200 as const,
-                payload: {
-                  server: 'aniembed-se-server',
-                  provider: `aniembed.se:${seResolved.stream.providerId}`,
-                  latencyMs: seResolved.stream.latencyMs,
-                  manifestPrewarmed: true,
-                  dohProvider,
-                  videoUrl: proxiedUrl,
-                  sources: [
-                    { quality: '1080p', url: proxiedUrl },
-                    { quality: '720p', url: proxiedUrl },
-                    { quality: '480p', url: proxiedUrl },
-                  ],
-                  subtitles: seSubs.length > 0 ? seSubs : buildFallbackSubtitles(),
-                  audioTracks: verifiedAudioTracks,
-                  activeAudio: activeAudioTrack,
-                  hasHindiDub: verifiedAudioTracks.some(
-                    (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
-                  ),
-                  ...(seResolved.dubConfirmedUnavailable ? { audioModeFallback: 'sub' } : {}),
-                  ...(seResolved.stream.intro ? { intro: seResolved.stream.intro } : {}),
-                  ...(seResolved.stream.outro ? { outro: seResolved.stream.outro } : {}),
-                },
-              };
-              resolvedWatchCache.set(seCacheKey, {
-                expiresAt: Date.now() + 180_000,
-                result: seResult,
-              });
-              return seResult;
+            const proxiedUrl = buildHlsProxyUrl(
+              seResolved.stream.streamUrl,
+              seResolved.stream.referer
+            );
+            let seSubs: Array<{ lang: string; url: string; source?: string }> =
+              seResolved.stream.subtitles.map((s) => ({
+                lang: s.lang,
+                url: buildSubProxyUrl(s.url, s.referer),
+                source: 'BURG',
+              }));
+            if (seSubs.length > 0 && resolvedAniListId) {
+              recordSharedSubtitles(resolvedAniListId, episodeNum, seSubs, 'BURG');
             }
-          }
+            seSubs = await ensureOpenSubtitlesAttached({
+              anilistId: resolvedAniListId || targetId,
+              episodeNum,
+              subs: seSubs,
+              preferredLang: subLang,
+              titleHint: titleHintQuery,
+              openSubtitlesOnly: true,
+              nonBlocking: true,
+            });
 
-          // Built-in Aniembed.se resolver (strictly anizone only — never overlap other servers)
-          if (/^\d+$/.test(targetId)) {
+            const verifiedAudioTracks = mergeVerifiedAudioTracks(
+              probe.audioTracks,
+              seResolved.hasSub,
+              seResolved.hasDub
+            );
+            const actualMode = seResolved.stream.audioMode;
+            const activeAudioTrack =
+              verifiedAudioTracks.find((t) =>
+                actualMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
+              ) ||
+              verifiedAudioTracks[0] ||
+              null;
+
+            return {
+              status: 200 as const,
+              payload: {
+                server: 'aniembed-se-server',
+                provider: 'burg-server-5',
+                latencyMs: seResolved.stream.latencyMs,
+                manifestPrewarmed: true,
+                dohProvider,
+                videoUrl: proxiedUrl,
+                sources: [
+                  { quality: '1080p', url: proxiedUrl },
+                  { quality: '720p', url: proxiedUrl },
+                  { quality: '480p', url: proxiedUrl },
+                ],
+                subtitles: seSubs,
+                audioTracks: verifiedAudioTracks,
+                activeAudio: activeAudioTrack,
+                hasHindiDub: verifiedAudioTracks.some(
+                  (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                ),
+                ...(seResolved.dubConfirmedUnavailable ? { audioModeFallback: 'sub' } : {}),
+                ...(seResolved.stream.intro ? { intro: seResolved.stream.intro } : {}),
+                ...(seResolved.stream.outro ? { outro: seResolved.stream.outro } : {}),
+              },
+            };
+          };
+
+          const runBackupSe = async () => {
+            if (!/^\d+$/.test(targetId)) return null;
             let fallbackMode: 'sub' | 'dub' = audioMode;
             let dubFallbackUsed = false;
-            let anivexaSe = await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, [
-              'anizone',
-            ]);
+            let anivexaSe = await resolveAnivexaHlsStream(
+              targetId,
+              episodeNum,
+              audioMode,
+              seBackupQueue
+            );
             if (!anivexaSe && audioMode === 'dub') {
               dubFallbackUsed = true;
               fallbackMode = 'sub';
-              anivexaSe = await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', [
-                'anizone',
-              ]);
-            }
-            if (anivexaSe) {
-              let seSubs: Array<{ lang: string; url: string; source?: string }> =
-                anivexaSe.subtitles.map((s) => ({
-                  ...s,
-                  source: anivexaSe.provider,
-                }));
-              if (seSubs.length > 0) {
-                recordSharedSubtitles(targetId, episodeNum, seSubs, anivexaSe.provider);
-              }
-              seSubs = await ensureOpenSubtitlesAttached({
-                anilistId: targetId,
+              anivexaSe = await resolveAnivexaHlsStream(
+                targetId,
                 episodeNum,
-                subs: seSubs,
-                preferredLang: subLang,
-                titleHint: titleHintQuery,
-                openSubtitlesOnly: true,
-              });
-              const verifiedAudioTracks = mergeVerifiedAudioTracks(
-                anivexaSe.audioTracks || [],
-                fallbackMode === 'sub' ? true : false,
-                fallbackMode === 'dub' ? true : false
+                'sub',
+                seBackupQueue
               );
-              const activeAudioTrack =
-                verifiedAudioTracks.find((t) =>
-                  fallbackMode === 'dub'
-                    ? t.langCode === 'en'
-                    : t.langCode === 'ja' || t.isOriginal
-                ) ||
-                verifiedAudioTracks[0] ||
-                null;
-              const seBackupResult = {
-                status: 200 as const,
-                payload: {
-                  server: 'aniembed-se-server',
-                  provider: `aniembed.se:${anivexaSe.provider}`,
-                  latencyMs: anivexaSe.latencyMs,
-                  manifestPrewarmed: true,
-                  dohProvider,
-                  videoUrl: anivexaSe.proxiedUrl,
-                  sources: [
-                    { quality: '1080p', url: anivexaSe.proxiedUrl },
-                    { quality: '720p', url: anivexaSe.proxiedUrl },
-                    { quality: '480p', url: anivexaSe.proxiedUrl },
-                  ],
-                  subtitles: seSubs.length > 0 ? seSubs : buildFallbackSubtitles(),
-                  audioTracks: verifiedAudioTracks,
-                  activeAudio: activeAudioTrack,
-                  hasHindiDub: verifiedAudioTracks.some(
-                    (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
-                  ),
-                  ...(dubFallbackUsed ? { audioModeFallback: 'sub' } : {}),
-                  ...(anivexaSe.intro ? { intro: anivexaSe.intro } : {}),
-                  ...(anivexaSe.outro ? { outro: anivexaSe.outro } : {}),
-                },
-              };
-              resolvedWatchCache.set(seCacheKey, {
-                expiresAt: Date.now() + 180_000,
-                result: seBackupResult,
-              });
-              return seBackupResult;
             }
+            if (!anivexaSe) return null;
+
+            let seSubs: Array<{ lang: string; url: string; source?: string }> =
+              anivexaSe.subtitles.map((s) => ({
+                ...s,
+                source: 'BURG',
+              }));
+            if (seSubs.length > 0) {
+              recordSharedSubtitles(targetId, episodeNum, seSubs, 'BURG');
+            }
+            seSubs = await ensureOpenSubtitlesAttached({
+              anilistId: targetId,
+              episodeNum,
+              subs: seSubs,
+              preferredLang: subLang,
+              titleHint: titleHintQuery,
+              openSubtitlesOnly: true,
+              nonBlocking: true,
+            });
+            const worker = await getAnivexaWorker().catch(() => null);
+            const otherMode: 'sub' | 'dub' = fallbackMode === 'sub' ? 'dub' : 'sub';
+            const otherModeAvail =
+              dubFallbackUsed || !worker
+                ? false
+                : await hasAnivexaAudioMode(
+                    worker,
+                    seBackupQueue,
+                    targetId,
+                    episodeNum,
+                    otherMode,
+                    1100,
+                    true
+                  );
+            const verifiedAudioTracks = mergeVerifiedAudioTracks(
+              anivexaSe.audioTracks || [],
+              fallbackMode === 'sub' ? true : otherModeAvail,
+              fallbackMode === 'dub' ? true : otherModeAvail
+            );
+            const activeAudioTrack =
+              verifiedAudioTracks.find((t) =>
+                fallbackMode === 'dub'
+                  ? t.langCode === 'en'
+                  : t.langCode === 'ja' || t.isOriginal
+              ) ||
+              verifiedAudioTracks[0] ||
+              null;
+            return {
+              status: 200 as const,
+              payload: {
+                server: 'aniembed-se-server',
+                provider: 'burg-server-5',
+                latencyMs: anivexaSe.latencyMs,
+                manifestPrewarmed: true,
+                dohProvider,
+                videoUrl: anivexaSe.proxiedUrl,
+                sources: [
+                  { quality: '1080p', url: anivexaSe.proxiedUrl },
+                  { quality: '720p', url: anivexaSe.proxiedUrl },
+                  { quality: '480p', url: anivexaSe.proxiedUrl },
+                ],
+                subtitles: seSubs,
+                audioTracks: verifiedAudioTracks,
+                activeAudio: activeAudioTrack,
+                hasHindiDub: verifiedAudioTracks.some(
+                  (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                ),
+                ...(dubFallbackUsed ? { audioModeFallback: 'sub' } : {}),
+                ...(anivexaSe.intro ? { intro: anivexaSe.intro } : {}),
+                ...(anivexaSe.outro ? { outro: anivexaSe.outro } : {}),
+              },
+            };
+          };
+
+          // Primary + automatic staggered backup after 1.2s
+          let seFinished = false;
+          const winnerSe = await new Promise<Awaited<ReturnType<typeof runPrimarySe>>>((resolve) => {
+            let pending = 2;
+            let backupStarted = false;
+            const settleNull = () => {
+              pending -= 1;
+              if (!seFinished && pending <= 0) {
+                seFinished = true;
+                resolve(null);
+              }
+            };
+            const accept = (res: Awaited<ReturnType<typeof runPrimarySe>>) => {
+              if (!seFinished && res) {
+                seFinished = true;
+                clearTimeout(staggerTimer);
+                resolve(res);
+              } else {
+                settleNull();
+              }
+            };
+            const triggerBackup = () => {
+              if (seFinished || backupStarted) return;
+              backupStarted = true;
+              void runBackupSe().then(accept, settleNull);
+            };
+            const staggerTimer = setTimeout(triggerBackup, 1200);
+            void runPrimarySe().then(
+              (res) => {
+                if (res) {
+                  accept(res);
+                } else {
+                  clearTimeout(staggerTimer);
+                  triggerBackup();
+                  settleNull();
+                }
+              },
+              () => {
+                clearTimeout(staggerTimer);
+                triggerBackup();
+                settleNull();
+              }
+            );
+          });
+
+          if (winnerSe) {
+            resolvedWatchCache.set(seCacheKey, {
+              expiresAt: Date.now() + 180_000,
+              result: winnerSe,
+            });
+            return winnerSe;
           }
 
           return {
-            error: `Aniembed.se stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
+            error: `BURG Server 5 stream unavailable for "${titleHintQuery.title || targetId}" EP ${episodeNum}.`,
             status: 502 as const,
           };
         } catch (err) {
           return {
-            error: (err as Error)?.message || 'Aniembed.se resolution failed',
+            error: (err as Error)?.message || 'BURG Server 5 resolution failed',
             status: 502 as const,
           };
         }
@@ -3883,7 +4620,9 @@ async function buildExpressApp(): Promise<express.Express> {
     const isAniPmRequest =
       normalizedServer === 'anipm-server' ||
       normalizedServer === 'anipm' ||
-      normalizedServer === 'server1';
+      normalizedServer === 'server3' ||
+      normalizedServer === 'server-3' ||
+      normalizedServer === 'burg server 3';
 
     if (isAniPmRequest && resolvedAniListId) {
       const pmCacheKey = ['anipm-server', resolvedAniListId, episodeNum, audioMode, dohProvider].join(':');
@@ -3898,112 +4637,32 @@ async function buildExpressApp(): Promise<express.Express> {
 
       const pmPromise = (async () => {
         try {
-          const pmResolved = await resolveAniPmStream({
-            anilistId: resolvedAniListId,
-            episodeNumber: episodeNum,
-            audioMode,
-          });
-          if (pmResolved.stream) {
+          const pmBackupQueue = ['anipm', 'reanime', 'anikoto', 'anizone', 'kaa', 'animegg'];
+          const runPrimaryPm = async () => {
+            const pmResolved = await resolveAniPmStream({
+              anilistId: resolvedAniListId,
+              episodeNumber: episodeNum,
+              audioMode,
+            });
+            if (!pmResolved.stream) return null;
             const probe = await verifyAndPrewarmStreamCandidate(
               pmResolved.stream.streamUrl,
               pmResolved.stream.referer
             );
-            if (probe.ok) {
-              const proxiedUrl = buildHlsProxyUrl(
-                pmResolved.stream.streamUrl,
-                pmResolved.stream.referer
-              );
-              let pmSubs: Array<{ lang: string; url: string; source?: string }> =
-                pmResolved.stream.subtitles.map((s) => ({
-                  lang: s.lang,
-                  url: buildSubProxyUrl(s.url, s.referer),
-                  source: 'AniPM',
-                }));
-              if (pmSubs.length > 0) {
-                recordSharedSubtitles(resolvedAniListId, episodeNum, pmSubs, 'AniPM');
-              }
-              pmSubs = await ensureOpenSubtitlesAttached({
-                anilistId: resolvedAniListId,
-                episodeNum,
-                subs: pmSubs,
-                preferredLang: subLang,
-                titleHint: titleHintQuery,
-                openSubtitlesOnly: true,
-              });
+            if (!probe.ok) return null;
 
-              const verifiedAudioTracks = mergeVerifiedAudioTracks(
-                probe.audioTracks,
-                pmResolved.hasSub,
-                pmResolved.hasDub
-              );
-              const actualMode = pmResolved.stream.audioMode;
-              const activeAudioTrack =
-                verifiedAudioTracks.find((t) =>
-                  actualMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
-                ) ||
-                verifiedAudioTracks[0] ||
-                null;
-
-              const pmResult = {
-                status: 200 as const,
-                payload: {
-                  server: 'anipm-server',
-                  provider: 'anipm',
-                  latencyMs: pmResolved.stream.latencyMs,
-                  manifestPrewarmed: true,
-                  dohProvider,
-                  videoUrl: proxiedUrl,
-                  sources: [
-                    { quality: '1080p', url: proxiedUrl },
-                    { quality: '720p', url: proxiedUrl },
-                    { quality: '480p', url: proxiedUrl },
-                  ],
-                  subtitles: pmSubs.length > 0 ? pmSubs : buildFallbackSubtitles(),
-                  audioTracks: verifiedAudioTracks,
-                  activeAudio: activeAudioTrack,
-                  hasHindiDub: verifiedAudioTracks.some(
-                    (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
-                  ),
-                  ...(pmResolved.dubConfirmedUnavailable ? { audioModeFallback: 'sub' } : {}),
-                  ...(pmResolved.stream.intro ? { intro: pmResolved.stream.intro } : {}),
-                  ...(pmResolved.stream.outro ? { outro: pmResolved.stream.outro } : {}),
-                },
-              };
-              resolvedWatchCache.set(pmCacheKey, {
-                expiresAt: Date.now() + 180_000,
-                result: pmResult,
-              });
-              return pmResult;
-            }
-          }
-
-          // Built-in AniPM resolver (strictly anipm only — never overlap other servers)
-          let fallbackMode: 'sub' | 'dub' = audioMode;
-          let fallbackDubUnavailable = false;
-          let anivexaPm = await resolveAnivexaHlsStream(
-            resolvedAniListId,
-            episodeNum,
-            audioMode,
-            ['anipm']
-          );
-          if (!anivexaPm && audioMode === 'dub') {
-            fallbackDubUnavailable = true;
-            fallbackMode = 'sub';
-            anivexaPm = await resolveAnivexaHlsStream(
-              resolvedAniListId,
-              episodeNum,
-              'sub',
-              ['anipm']
+            const proxiedUrl = buildHlsProxyUrl(
+              pmResolved.stream.streamUrl,
+              pmResolved.stream.referer
             );
-          }
-          if (anivexaPm) {
             let pmSubs: Array<{ lang: string; url: string; source?: string }> =
-              anivexaPm.subtitles.map((s) => ({
-                ...s,
-                source: 'anipm',
+              pmResolved.stream.subtitles.map((s) => ({
+                lang: s.lang,
+                url: buildSubProxyUrl(s.url, s.referer),
+                source: 'BURG',
               }));
             if (pmSubs.length > 0) {
-              recordSharedSubtitles(resolvedAniListId, episodeNum, pmSubs, 'anipm');
+              recordSharedSubtitles(resolvedAniListId, episodeNum, pmSubs, 'BURG');
             }
             pmSubs = await ensureOpenSubtitlesAttached({
               anilistId: resolvedAniListId,
@@ -4012,21 +4671,105 @@ async function buildExpressApp(): Promise<express.Express> {
               preferredLang: subLang,
               titleHint: titleHintQuery,
               openSubtitlesOnly: true,
+              nonBlocking: true,
             });
-            const pmAvail = fallbackDubUnavailable
-              ? { verified: true, hasSub: true, hasDub: false }
-              : await checkAniPmAudioAvailability({
-                  anilistId: resolvedAniListId,
-                  episodeNumber: episodeNum,
-                }).catch(() => ({
-                  verified: false,
-                  hasSub: fallbackMode === 'sub',
-                  hasDub: fallbackMode === 'dub',
-                }));
+
+            const verifiedAudioTracks = mergeVerifiedAudioTracks(
+              probe.audioTracks,
+              pmResolved.hasSub,
+              pmResolved.hasDub
+            );
+            const actualMode = pmResolved.stream.audioMode;
+            const activeAudioTrack =
+              verifiedAudioTracks.find((t) =>
+                actualMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
+              ) ||
+              verifiedAudioTracks[0] ||
+              null;
+
+            return {
+              status: 200 as const,
+              payload: {
+                server: 'anipm-server',
+                provider: 'burg-server-3',
+                latencyMs: pmResolved.stream.latencyMs,
+                manifestPrewarmed: true,
+                dohProvider,
+                videoUrl: proxiedUrl,
+                sources: [
+                  { quality: '1080p', url: proxiedUrl },
+                  { quality: '720p', url: proxiedUrl },
+                  { quality: '480p', url: proxiedUrl },
+                ],
+                subtitles: pmSubs,
+                audioTracks: verifiedAudioTracks,
+                activeAudio: activeAudioTrack,
+                hasHindiDub: verifiedAudioTracks.some(
+                  (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                ),
+                ...(pmResolved.dubConfirmedUnavailable ? { audioModeFallback: 'sub' } : {}),
+                ...(pmResolved.stream.intro ? { intro: pmResolved.stream.intro } : {}),
+                ...(pmResolved.stream.outro ? { outro: pmResolved.stream.outro } : {}),
+              },
+            };
+          };
+
+          const runBackupPm = async () => {
+            let fallbackMode: 'sub' | 'dub' = audioMode;
+            let fallbackDubUnavailable = false;
+            let anivexaPm = await resolveAnivexaHlsStream(
+              resolvedAniListId,
+              episodeNum,
+              audioMode,
+              pmBackupQueue
+            );
+            if (!anivexaPm && audioMode === 'dub') {
+              fallbackDubUnavailable = true;
+              fallbackMode = 'sub';
+              anivexaPm = await resolveAnivexaHlsStream(
+                resolvedAniListId,
+                episodeNum,
+                'sub',
+                pmBackupQueue
+              );
+            }
+            if (!anivexaPm) return null;
+
+            let pmSubs: Array<{ lang: string; url: string; source?: string }> =
+              anivexaPm.subtitles.map((s) => ({
+                ...s,
+                source: 'BURG',
+              }));
+            if (pmSubs.length > 0) {
+              recordSharedSubtitles(resolvedAniListId, episodeNum, pmSubs, 'BURG');
+            }
+            pmSubs = await ensureOpenSubtitlesAttached({
+              anilistId: resolvedAniListId,
+              episodeNum,
+              subs: pmSubs,
+              preferredLang: subLang,
+              titleHint: titleHintQuery,
+              openSubtitlesOnly: true,
+              nonBlocking: true,
+            });
+            const worker = await getAnivexaWorker().catch(() => null);
+            const otherMode: 'sub' | 'dub' = fallbackMode === 'sub' ? 'dub' : 'sub';
+            const otherModeAvail =
+              fallbackDubUnavailable || !worker
+                ? false
+                : await hasAnivexaAudioMode(
+                    worker,
+                    pmBackupQueue,
+                    resolvedAniListId,
+                    episodeNum,
+                    otherMode,
+                    1100,
+                    true
+                  );
             const verifiedAudioTracks = mergeVerifiedAudioTracks(
               anivexaPm.audioTracks || [],
-              fallbackMode === 'sub' ? true : pmAvail.hasSub,
-              fallbackDubUnavailable ? false : fallbackMode === 'dub' ? true : pmAvail.hasDub
+              fallbackMode === 'sub' ? true : otherModeAvail,
+              fallbackDubUnavailable ? false : fallbackMode === 'dub' ? true : otherModeAvail
             );
             const activeAudioTrack =
               verifiedAudioTracks.find((t) =>
@@ -4034,11 +4777,11 @@ async function buildExpressApp(): Promise<express.Express> {
               ) ||
               verifiedAudioTracks[0] ||
               null;
-            const pmFallbackResult = {
+            return {
               status: 200 as const,
               payload: {
                 server: 'anipm-server',
-                provider: 'anipm',
+                provider: 'burg-server-3',
                 latencyMs: anivexaPm.latencyMs,
                 manifestPrewarmed: true,
                 dohProvider,
@@ -4048,7 +4791,7 @@ async function buildExpressApp(): Promise<express.Express> {
                   { quality: '720p', url: anivexaPm.proxiedUrl },
                   { quality: '480p', url: anivexaPm.proxiedUrl },
                 ],
-                subtitles: pmSubs.length > 0 ? pmSubs : buildFallbackSubtitles(),
+                subtitles: pmSubs,
                 audioTracks: verifiedAudioTracks,
                 activeAudio: activeAudioTrack,
                 hasHindiDub: verifiedAudioTracks.some(
@@ -4059,20 +4802,68 @@ async function buildExpressApp(): Promise<express.Express> {
                 ...(anivexaPm.outro ? { outro: anivexaPm.outro } : {}),
               },
             };
+          };
+
+          // Primary + automatic staggered backup after 1.2s
+          let pmFinished = false;
+          const winnerPm = await new Promise<Awaited<ReturnType<typeof runPrimaryPm>>>((resolve) => {
+            let pending = 2;
+            let backupStarted = false;
+            const settleNull = () => {
+              pending -= 1;
+              if (!pmFinished && pending <= 0) {
+                pmFinished = true;
+                resolve(null);
+              }
+            };
+            const accept = (res: Awaited<ReturnType<typeof runPrimaryPm>>) => {
+              if (!pmFinished && res) {
+                pmFinished = true;
+                clearTimeout(staggerTimer);
+                resolve(res);
+              } else {
+                settleNull();
+              }
+            };
+            const triggerBackup = () => {
+              if (pmFinished || backupStarted) return;
+              backupStarted = true;
+              void runBackupPm().then(accept, settleNull);
+            };
+            const staggerTimer = setTimeout(triggerBackup, 1200);
+            void runPrimaryPm().then(
+              (res) => {
+                if (res) {
+                  accept(res);
+                } else {
+                  clearTimeout(staggerTimer);
+                  triggerBackup();
+                  settleNull();
+                }
+              },
+              () => {
+                clearTimeout(staggerTimer);
+                triggerBackup();
+                settleNull();
+              }
+            );
+          });
+
+          if (winnerPm) {
             resolvedWatchCache.set(pmCacheKey, {
               expiresAt: Date.now() + 180_000,
-              result: pmFallbackResult,
+              result: winnerPm,
             });
-            return pmFallbackResult;
+            return winnerPm;
           }
 
           return {
-            error: `AniPM stream unavailable for "${titleHintQuery.title || resolvedAniListId}" EP ${episodeNum} (${audioMode}).`,
+            error: `BURG Server 3 stream unavailable for "${titleHintQuery.title || resolvedAniListId}" EP ${episodeNum} (${audioMode}).`,
             status: 502 as const,
           };
         } catch (err) {
           return {
-            error: (err as Error)?.message || 'AniPM resolution failed',
+            error: (err as Error)?.message || 'BURG Server 3 resolution failed',
             status: 502 as const,
           };
         }
@@ -4086,47 +4877,47 @@ async function buildExpressApp(): Promise<express.Express> {
 
     const getAnivexaProviderQueueForServer = (srv: string, _mode: 'sub' | 'dub'): string[] => {
       const ALL_ANIVEXA_PROVIDERS = [
+        'reanime',
         'anipm',
         'anikoto',
-        'reanime',
         'anizone',
+        'kaa',
+        'animegg',
         'senshi',
         'animedunya',
         'animeonsen',
         'aniwaves',
-        'animegg',
         'animenosub',
         'mkissa',
-        'kaa',
       ];
       if (srv === 'auto' || srv === 'automatic' || srv === 'probe') {
         return ALL_ANIVEXA_PROVIDERS;
       }
-      // Strict per-source mapping: each named source uses ONLY its own provider
-      const strictProviderMap: Record<string, string[]> = {
-        'hianime-server': ['anikoto'],
-        hianime: ['anikoto'],
-        'reanime-server': ['reanime'],
-        reanime: ['reanime'],
-        'anipm-server': ['anipm'],
-        anipm: ['anipm'],
-        'aniembed-se-server': ['anizone'],
-        'aniembed-se': ['anizone'],
-        anizone: ['anizone'],
-        anikoto: ['anikoto'],
-        server1: ['anipm'],
-        server2: ['anikoto'],
-        server3: ['reanime'],
-        server4: ['anizone'],
-        server5: ['senshi'],
-        server6: ['animedunya'],
+      // Primary node first, followed by healthy BURG failover nodes so every server stays reliable
+      const primaryWithFailoverMap: Record<string, string[]> = {
+        'reanime-server': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg', 'senshi', 'aniwaves'],
+        reanime: ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg', 'senshi', 'aniwaves'],
+        'server1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        'server-1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        'burg server 1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        'hianime-server': ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'],
+        hianime: ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'],
+        'anipm-server': ['anipm', 'reanime', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        anipm: ['anipm', 'reanime', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        'animeembed-server': ['kaa', 'animegg', 'reanime', 'anikoto', 'anipm', 'anizone'],
+        animeembed: ['kaa', 'animegg', 'reanime', 'anikoto', 'anipm', 'anizone'],
+        'aniembed-se-server': ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'],
+        'aniembed-se': ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'],
+        aniembedse: ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'],
+        anizone: ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'],
+        anikoto: ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'],
       };
-      if (strictProviderMap[srv]) {
-        return strictProviderMap[srv];
+      if (primaryWithFailoverMap[srv]) {
+        return primaryWithFailoverMap[srv];
       }
       const directKnownProviders = new Set(ALL_ANIVEXA_PROVIDERS);
       if (directKnownProviders.has(srv)) {
-        return [srv];
+        return [srv, ...ALL_ANIVEXA_PROVIDERS.filter((p) => p !== srv).slice(0, 4)];
       }
       return ALL_ANIVEXA_PROVIDERS;
     };
@@ -4155,49 +4946,26 @@ async function buildExpressApp(): Promise<express.Express> {
             requestedQueue
           );
 
-          if (!anivexaResult && requestedQueue.length <= 2) {
-            const backupQueue = ['anikoto', 'anizone', 'anipm', 'reanime'].filter(
-              (p) => !requestedQueue.includes(p)
-            );
-            anivexaResult = await resolveAnivexaHlsStream(
-              resolvedAniListId,
-              episodeNum,
-              audioMode,
-              backupQueue
-            );
-          }
-
           if (!anivexaResult && audioMode === 'dub') {
             dubConfirmedUnavailable = true;
             actualAudioMode = 'sub';
             const subFallbackQueue = getAnivexaProviderQueueForServer(normalizedServer, 'sub');
-            anivexaResult =
-              (await resolveAnivexaHlsStream(
-                resolvedAniListId,
-                episodeNum,
-                'sub',
-                subFallbackQueue
-              )) ||
-              (subFallbackQueue.length <= 2
-                ? await resolveAnivexaHlsStream(
-                    resolvedAniListId,
-                    episodeNum,
-                    'sub',
-                    ['anikoto', 'anizone', 'anipm', 'reanime'].filter(
-                      (p) => !subFallbackQueue.includes(p)
-                    )
-                  )
-                : null);
+            anivexaResult = await resolveAnivexaHlsStream(
+              resolvedAniListId,
+              episodeNum,
+              'sub',
+              subFallbackQueue
+            );
           }
 
           if (anivexaResult) {
             let realSubs: Array<{ lang: string; url: string; source?: string }> =
               anivexaResult.subtitles.map((s) => ({
                 ...s,
-                source: anivexaResult.provider,
+                source: 'BURG',
               }));
             if (realSubs.length > 0) {
-              recordSharedSubtitles(resolvedAniListId, episodeNum, realSubs, anivexaResult.provider);
+              recordSharedSubtitles(resolvedAniListId, episodeNum, realSubs, 'BURG');
             }
 
             const workerPromise = getAnivexaWorker().catch(() => null);
@@ -4212,7 +4980,8 @@ async function buildExpressApp(): Promise<express.Express> {
                 preferredLang: subLang,
                 titleHint: titleHintQuery,
                 skipProvider: anivexaResult.provider,
-                openSubtitlesOnly: !isExplicitMultiProbe,
+                openSubtitlesOnly: true,
+                nonBlocking: true,
               }),
               dubConfirmedUnavailable
                 ? Promise.resolve(false)
@@ -4234,8 +5003,7 @@ async function buildExpressApp(): Promise<express.Express> {
             ]);
 
             realSubs = attachedSubs;
-            const proxiedSubtitles =
-              realSubs.length > 0 ? realSubs : buildFallbackSubtitles();
+            const proxiedSubtitles = realSubs;
 
             const subAvailable = actualAudioMode === 'sub' ? true : otherModeAvailable;
             const dubAvailable = actualAudioMode === 'dub' ? true : otherModeAvailable;
@@ -4252,11 +5020,24 @@ async function buildExpressApp(): Promise<express.Express> {
                 actualAudioMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
               ) || verifiedAudioTracks[0] || null;
 
+            const normalizedBurgProvider =
+              normalizedServer === 'reanime-server' || normalizedServer === 'reanime'
+                ? 'burg-server-1'
+                : normalizedServer === 'hianime-server'
+                  ? 'burg-server-2'
+                  : normalizedServer === 'anipm-server'
+                    ? 'burg-server-3'
+                    : normalizedServer === 'animeembed-server'
+                      ? 'burg-server-4'
+                      : normalizedServer === 'aniembed-se-server'
+                        ? 'burg-server-5'
+                        : 'burg-node';
+
             const result = {
               status: 200 as const,
               payload: {
                 server: normalizedServer,
-                provider: anivexaResult.provider,
+                provider: normalizedBurgProvider,
                 latencyMs: anivexaResult.latencyMs,
                 probedProviders: anivexaResult.probedCount,
                 manifestPrewarmed: true,
@@ -4323,14 +5104,13 @@ async function buildExpressApp(): Promise<express.Express> {
           { quality: '720p', url: secondaryUrl },
           { quality: '480p', url: tertiaryUrl },
         ],
-        subtitles:
-          harvestedFallbackSubs.length > 0 ? harvestedFallbackSubs : buildFallbackSubtitles(),
+        subtitles: harvestedFallbackSubs,
       },
     };
   };
 
   // ====================================================
-  // ANIVEXA-API & MOVIEBOX INTEGRATED ROUTES + PROXIES
+  // ANIVEXA-API INTEGRATED ROUTES + PROXIES
   // ====================================================
   const dohWarmCache = new Map<string, number>();
   const resolvedWatchCache = new Map<
@@ -4395,13 +5175,73 @@ async function buildExpressApp(): Promise<express.Express> {
 
   const inferSubtitleLangLabel = (rawLabel?: string | null, rawUrl?: string | null): string => {
     let label = String(rawLabel || '').trim();
-    if (/^(?:undefined|null|unknown|language)$/i.test(label)) {
+    if (/^(?:undefined|null|unknown|language|und|track\s*\d*|subtitles?|default)$/i.test(label)) {
       label = '';
     }
     const cleanLabel = label.replace(/^Language\s*\(([^)]+)\)\s*/i, '$1 · ').trim();
     const urlStr = String(rawUrl || '');
 
-    const CODE_TO_LANG: Array<[RegExp, string]> = [
+    const EXACT_CODE_TO_LANG: Record<string, string> = {
+      en: 'English',
+      eng: 'English',
+      'en-us': 'English',
+      'en-gb': 'English',
+      english: 'English',
+      enm: 'English (Honorific)',
+      hi: 'Hindi',
+      hin: 'Hindi',
+      hindi: 'Hindi',
+      ja: 'Japanese',
+      jp: 'Japanese',
+      jpn: 'Japanese',
+      japanese: 'Japanese',
+      es: 'Spanish',
+      spa: 'Spanish',
+      'es-la': 'Spanish',
+      'es-419': 'Spanish',
+      lat: 'Spanish',
+      las: 'Spanish',
+      spanish: 'Spanish',
+      pt: 'Portuguese',
+      por: 'Portuguese',
+      pob: 'Portuguese',
+      'pt-br': 'Portuguese',
+      portuguese: 'Portuguese',
+      ar: 'Arabic',
+      ara: 'Arabic',
+      arabic: 'Arabic',
+      fr: 'French',
+      fre: 'French',
+      fra: 'French',
+      french: 'French',
+      de: 'German',
+      ger: 'German',
+      deu: 'German',
+      german: 'German',
+      it: 'Italian',
+      ita: 'Italian',
+      italian: 'Italian',
+      ru: 'Russian',
+      rus: 'Russian',
+      russian: 'Russian',
+      pl: 'Polish',
+      pol: 'Polish',
+      id: 'Indonesian',
+      ind: 'Indonesian',
+      ko: 'Korean',
+      kor: 'Korean',
+      zh: 'Chinese',
+      chi: 'Chinese',
+      zho: 'Chinese',
+      th: 'Thai',
+      tha: 'Thai',
+      vi: 'Vietnamese',
+      vie: 'Vietnamese',
+      tr: 'Turkish',
+      tur: 'Turkish',
+    };
+
+    const URL_CODE_TO_LANG: Array<[RegExp, string]> = [
       [/\b(?:eng|en)\b/i, 'English'],
       [/\benm\b/i, 'English (Honorific)'],
       [/\b(?:hin|hi)\b/i, 'Hindi'],
@@ -4423,22 +5263,28 @@ async function buildExpressApp(): Promise<express.Express> {
     ];
 
     if (cleanLabel) {
+      const lower = cleanLabel.toLowerCase().replace(/_/g, '-');
+      if (EXACT_CODE_TO_LANG[lower]) {
+        return EXACT_CODE_TO_LANG[lower];
+      }
       if (/^enm\b/i.test(cleanLabel)) {
         return cleanLabel.replace(/^enm\s*[·:]?\s*/i, 'English ').trim();
+      }
+      if (/^eng\b/i.test(cleanLabel)) {
+        return cleanLabel.replace(/^eng\b/i, 'English').trim();
       }
       return cleanLabel;
     }
 
     const fileMatch = urlStr.match(/[/_-]([a-z]{2,3})(?:[/_.-]\d+)?\.(?:ass|ssa|srt|vtt)(?:$|\?)/i);
     if (fileMatch?.[1]) {
-      for (const [rx, pretty] of CODE_TO_LANG) {
-        if (rx.test(fileMatch[1])) return pretty;
-      }
+      const lowerFileCode = fileMatch[1].toLowerCase();
+      if (EXACT_CODE_TO_LANG[lowerFileCode]) return EXACT_CODE_TO_LANG[lowerFileCode];
     }
-    for (const [rx, pretty] of CODE_TO_LANG) {
+    for (const [rx, pretty] of URL_CODE_TO_LANG) {
       if (rx.test(urlStr)) return pretty;
     }
-    return 'Unknown';
+    return 'English';
   };
 
   const getSubtitleTrackRank = (
@@ -4751,6 +5597,13 @@ async function buildExpressApp(): Promise<express.Express> {
     return anivexaWreqPromise;
   };
 
+  if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME && !process.env.NOW_REGION) {
+    setTimeout(() => {
+      void getAnivexaWorker().catch(() => {});
+      void getAnivexaWreq().catch(() => {});
+    }, 250);
+  }
+
   const isSafePublicHttpUrl = (rawUrl: string): URL | null => {
     try {
       const parsed = new URL(rawUrl);
@@ -4812,8 +5665,14 @@ async function buildExpressApp(): Promise<express.Express> {
       headers.Origin = safeReferer.origin;
     }
 
+    const isServerless = Boolean(
+      process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+    );
+    const disableWreq =
+      process.env.BURG_DISABLE_WREQ === '1' ||
+      (isServerless && process.env.BURG_FORCE_WREQ !== '1');
     const preferWreq =
-      host.includes('settlar.io') || host.includes('ani.pm');
+      !disableWreq && (host.includes('settlar.io') || host.includes('ani.pm'));
 
     const assertSafeRedirectTarget = (resp: globalThis.Response) => {
       if (resp.url && !isSafePublicHttpUrl(resp.url)) {
@@ -4822,12 +5681,14 @@ async function buildExpressApp(): Promise<express.Express> {
       return resp;
     };
 
-    const wreqMod = await getAnivexaWreq();
+    const wreqMod = !disableWreq ? await getAnivexaWreq() : null;
     if (preferWreq && wreqMod?.wreqFetch) {
       try {
         return assertSafeRedirectTarget(
           await wreqMod.wreqFetch(targetUrl.href, {
             session: host.includes('settlar') || host.includes('ani.pm') ? 'anipm' : 'hlsproxy',
+            timeoutMs: Math.min(timeoutMs, 5000),
+            signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
             headers,
           })
         );
@@ -4851,6 +5712,8 @@ async function buildExpressApp(): Promise<express.Express> {
           return assertSafeRedirectTarget(
             await wreqMod.wreqFetch(targetUrl.href, {
               session: 'hlsproxy',
+              timeoutMs: Math.min(timeoutMs, 4500),
+              signal: AbortSignal.timeout(Math.min(timeoutMs, 4500)),
               headers,
             })
           );
@@ -4936,6 +5799,12 @@ async function buildExpressApp(): Promise<express.Express> {
     if (pkey) params.set('pkey', pkey);
     if (unwrap) params.set('unwrap', '1');
     return `/api/hls-proxy?${params.toString()}`;
+  };
+
+  const buildMediaProxyUrl = (targetUrl: string, referer?: string): string => {
+    const params = new URLSearchParams({ url: targetUrl });
+    if (referer) params.set('referer', referer);
+    return `/api/media-proxy?${params.toString()}`;
   };
 
   const buildSubProxyUrl = (targetUrl: string, referer?: string): string => {
@@ -5077,6 +5946,32 @@ async function buildExpressApp(): Promise<express.Express> {
     });
   };
 
+  const sanitizeMediaSegmentContentType = (
+    rawType: string | null | undefined,
+    urlPath: string,
+    bodyOut: Buffer,
+    unwrap: boolean
+  ): string => {
+    if (unwrap) return 'video/mp2t';
+    const lower = String(rawType || '').trim().toLowerCase();
+    if (bodyOut.length >= 188 && bodyOut[0] === 0x47) {
+      return 'video/mp2t';
+    }
+    if (/\.ts(\?|$)/i.test(urlPath)) {
+      return 'video/mp2t';
+    }
+    if (/\.m4s(\?|$)|\.mp4(\?|$)/i.test(urlPath)) {
+      return 'video/mp4';
+    }
+    if (bodyOut.length === 16 || /\.key(\?|$)|\.bin(\?|$)/i.test(urlPath)) {
+      return 'application/octet-stream';
+    }
+    if (!lower || lower.startsWith('text/') || lower.includes('trolltech')) {
+      return bodyOut.length > 64 ? 'video/mp2t' : 'application/octet-stream';
+    }
+    return String(rawType).trim();
+  };
+
   const prewarmFirstMediaSegments = async (
     childPlain: string,
     childBaseUrl: string,
@@ -5123,9 +6018,12 @@ async function buildExpressApp(): Promise<express.Express> {
           if (!upstream.ok) return;
           const rawBuf = Buffer.from(await upstream.arrayBuffer());
           const bodyOut = unwrapSegments ? unwrapFlixImageSegment(rawBuf) : rawBuf;
-          const contentType = unwrapSegments
-            ? 'video/mp2t'
-            : upstream.headers.get('content-type') || 'application/octet-stream';
+          const contentType = sanitizeMediaSegmentContentType(
+            upstream.headers.get('content-type'),
+            segParsed.pathname,
+            bodyOut,
+            unwrapSegments
+          );
           cacheHlsSegment(segKey, contentType, bodyOut, 120_000);
         } catch {
           // Best-effort prewarm of initial segment
@@ -5323,7 +6221,7 @@ async function buildExpressApp(): Promise<express.Express> {
     }
 
     try {
-      const upstream = await fetchUpstreamAsset(parsed, referer, 3800);
+      const upstream = await fetchUpstreamAsset(parsed, referer, 3000);
       if (externalSignal?.aborted || !upstream.ok) return { ok: false, audioTracks: [] };
       const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
       let detectedAudioTracks: ResolvedAudioTrackItem[] = [];
@@ -5532,21 +6430,29 @@ async function buildExpressApp(): Promise<express.Express> {
         }
 
         const { candReferer: streamReferer, candPkey: playlistKey } = getCandMeta(chosen);
-        const proxiedUrl = buildHlsProxyUrl(chosen.url, streamReferer, playlistKey, false);
+        const isHlsStream =
+          chosen.type === 'hls' ||
+          /\.m3u8(\?|$)/i.test(chosen.url) ||
+          Boolean(playlistKey);
+        const proxiedUrl = isHlsStream
+          ? buildHlsProxyUrl(chosen.url, streamReferer, playlistKey, false)
+          : buildMediaProxyUrl(chosen.url, streamReferer);
 
         const chosenSubs = Array.isArray(chosen.subtitles) ? chosen.subtitles : [];
-        const sameAudioFallbackSubs =
-          chosenSubs.length > 0
-            ? []
-            : hlsCandidates
-                .filter((c) => !chosen.audio || !c.audio || c.audio === chosen.audio)
-                .flatMap((c) => (Array.isArray(c.subtitles) ? c.subtitles : []));
-        const allRawSubs = chosenSubs.length > 0 ? chosenSubs : sameAudioFallbackSubs;
+        const sameAudioSiblingSubs = hlsCandidates
+          .filter((c) => c !== chosen && (!chosen.audio || !c.audio || c.audio === chosen.audio))
+          .flatMap((c) => (Array.isArray(c.subtitles) ? c.subtitles : []));
+        const allRawSubs = [...chosenSubs, ...sameAudioSiblingSubs];
 
         const rankedRawSubs: Array<{ lang: string; url: string; rank: number }> = [];
         const seenSubUrls = new Set<string>();
         for (const sub of allRawSubs) {
-          const rawSubUrl = String(sub?.url || '').trim();
+          const rawKind = String((sub as { kind?: string }).kind || '').trim().toLowerCase();
+          if (rawKind === 'thumbnails' || rawKind === 'chapters' || rawKind === 'metadata') {
+            continue;
+          }
+          const subRecord = sub as { url?: string; file?: string; src?: string };
+          const rawSubUrl = String(subRecord.url || subRecord.file || subRecord.src || '').trim();
           if (!rawSubUrl || isBinaryOrUnsupportedSubtitleUrl(rawSubUrl) || seenSubUrls.has(rawSubUrl)) {
             continue;
           }
@@ -5980,8 +6886,8 @@ async function buildExpressApp(): Promise<express.Express> {
       openSubtitlesOnly: params.openSubtitlesOnly,
     }).catch(() => []);
 
-    // Never block watch stream startup on external OpenSubtitles searches; warm cache in background
-    if (params.nonBlocking !== false) {
+    // Only skip blocking if caller explicitly asked for nonBlocking: true
+    if (params.nonBlocking === true) {
       void harvestTask;
       return realSubs;
     }
@@ -6086,9 +6992,12 @@ async function buildExpressApp(): Promise<express.Express> {
           }
 
           const bodyOut = unwrap ? unwrapFlixImageSegment(rawBuffer) : rawBuffer;
-          const resolvedType = unwrap
-            ? 'video/mp2t'
-            : upstream.headers.get('content-type') || 'application/octet-stream';
+          const resolvedType = sanitizeMediaSegmentContentType(
+            upstream.headers.get('content-type'),
+            targetUrl.pathname,
+            bodyOut,
+            unwrap
+          );
           cacheHlsSegment(segmentCacheKey, resolvedType, bodyOut, 120_000);
           return {
             status: 200,
@@ -6157,14 +7066,47 @@ async function buildExpressApp(): Promise<express.Express> {
 
       if (isAssOrSsa) {
         text = convertAssToWebVtt(text);
-      } else if (!trimmed.startsWith('WEBVTT')) {
-        // Convert SRT timestamps (H:MM:SS,mmm or HH:MM:SS,mmm) cleanly into WebVTT and strip ASS override tags
-        const converted = text
+      } else {
+        let converted = text
           .replace(/\r\n?/g, '\n')
-          .replace(/(^|\s)(\d):(\d{2}:\d{2}[.,]\d{3})/g, '$10$2:$3')
-          .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
+          // Normalize both start & end SRT timestamps (0:01:23,456 / 00:01:23,45 -> 00:01:23.456)
+          .replace(/(\b)(\d):(\d{2}:\d{2})[.,](\d{1,3})/g, (_m, _b, h, rest, frac) =>
+            `0${h}:${rest}.${String(frac).padEnd(3, '0')}`
+          )
+          .replace(/(\d{2}:\d{2}:\d{2})[.,](\d{1,3})/g, (_m, hms, frac) =>
+            `${hms}.${String(frac).padEnd(3, '0')}`
+          )
           .replace(/\{\\[^}]*\}/g, '');
-        text = `WEBVTT\n\n${converted}`;
+
+        // Normalize MPEGTS offset when HLS X-TIMESTAMP-MAP specifies non-zero timeline offset
+        const tsMapMatch = converted.match(
+          /^X-TIMESTAMP-MAP\s*=.*?\bLOCAL:(\d{2}:\d{2}:\d{2}\.\d{3}).*?\bMPEGTS:(\d+)/im
+        );
+        if (tsMapMatch) {
+          const localSecs = parseAssTimestampToSeconds(tsMapMatch[1]) || 0;
+          const mpegtsSecs = Number(tsMapMatch[2]) / 90000;
+          const deltaSecs = mpegtsSecs - localSecs;
+          // Shift cues only when upstream declared >0.25s MPEGTS drift relative to 0-based HLS player timeline
+          if (Number.isFinite(deltaSecs) && Math.abs(deltaSecs) > 0.25 && Math.abs(deltaSecs) < 7200) {
+            converted = converted.replace(
+              /^(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}\.\d{3})(.*)$/gm,
+              (_line, sRaw, eRaw, rest) => {
+                const sVal = parseAssTimestampToSeconds(sRaw) ?? 0;
+                const eVal = parseAssTimestampToSeconds(eRaw) ?? 0;
+                return `${formatVttTime(Math.max(0, sVal + deltaSecs))} --> ${formatVttTime(
+                  Math.max(0, eVal + deltaSecs)
+                )}${rest}`;
+              }
+            );
+          }
+          converted = converted.replace(/^X-TIMESTAMP-MAP[^\n]*\n?/gim, '');
+        }
+
+        if (!converted.trim().startsWith('WEBVTT')) {
+          text = `WEBVTT\n\n${converted}`;
+        } else {
+          text = converted;
+        }
       }
       res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -6213,11 +7155,19 @@ async function buildExpressApp(): Promise<express.Express> {
       });
       clearTimeout(headerTimeout);
 
-      if ((upstream.status === 403 || upstream.status === 503) && !controller.signal.aborted) {
+      const isServerlessMedia = Boolean(
+        process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+      );
+      const disableWreqMedia =
+        process.env.BURG_DISABLE_WREQ === '1' ||
+        (isServerlessMedia && process.env.BURG_FORCE_WREQ !== '1');
+      if (!disableWreqMedia && (upstream.status === 403 || upstream.status === 503) && !controller.signal.aborted) {
         const wreqMod = await getAnivexaWreq();
         if (wreqMod?.wreqFetch) {
           upstream = await wreqMod.wreqFetch(targetUrl.href, {
             session: 'hlsproxy',
+            timeoutMs: 4500,
+            signal: AbortSignal.timeout(4500),
             headers,
           });
         }
@@ -6484,19 +7434,19 @@ async function buildExpressApp(): Promise<express.Express> {
   };
 
   app.get('/stream/hianime/:id/:audio/:ep', (req: Request, res: Response) => {
-    void handleServerStreamRoute(req, res, 'hianime-server', 'HiAnime');
+    void handleServerStreamRoute(req, res, 'hianime-server', 'BURG Server 2');
   });
 
   app.get('/stream/anipm/:id/:audio/:ep', (req: Request, res: Response) => {
-    void handleServerStreamRoute(req, res, 'anipm-server', 'AniPM');
+    void handleServerStreamRoute(req, res, 'anipm-server', 'BURG Server 3');
   });
 
   app.get('/stream/animeembed/:id/:audio/:ep', (req: Request, res: Response) => {
-    void handleServerStreamRoute(req, res, 'animeembed-server', 'AnimeEmbed');
+    void handleServerStreamRoute(req, res, 'animeembed-server', 'BURG Server 4');
   });
 
   app.get('/stream/aniembedse/:id/:audio/:ep', (req: Request, res: Response) => {
-    void handleServerStreamRoute(req, res, 'aniembed-se-server', 'Aniembed.se');
+    void handleServerStreamRoute(req, res, 'aniembed-se-server', 'BURG Server 5');
   });
 
   app.get('/captcha/mkissa', (req: Request, res: Response) => {
@@ -6504,6 +7454,7 @@ async function buildExpressApp(): Promise<express.Express> {
   });
 
   app.get('/api/app-update', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const origin = getAppBaseUrl(req);
       const apk = buildUniversalApk(origin);
@@ -6516,7 +7467,6 @@ async function buildExpressApp(): Promise<express.Express> {
         'Backup & restore archive support, smoother landscape touch controls, and faster episode playback.';
       const forceUpdate = process.env.BURG_FORCE_UPDATE === '1' || process.env.BURG_FORCE_UPDATE === 'true';
 
-      res.setHeader('Cache-Control', 'no-store');
       res.json({
         latestVersion,
         versionCode,
@@ -6530,12 +7480,13 @@ async function buildExpressApp(): Promise<express.Express> {
       });
     } catch (err) {
       res.status(500).json({
-        error: (err as Error).message || 'Unable to check app updates',
+        error: (err as Error).message || 'Unable to check app updates right now.',
       });
     }
   });
 
   app.get('/api/download/apk/info', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const origin = getAppBaseUrl(req);
       const apk = buildUniversalApk(origin);
@@ -6562,6 +7513,7 @@ async function buildExpressApp(): Promise<express.Express> {
   });
 
   app.get('/api/download/apk', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const origin = getAppBaseUrl(req);
       const apk = buildUniversalApk(origin);
@@ -6569,11 +7521,10 @@ async function buildExpressApp(): Promise<express.Express> {
       res.setHeader('Content-Disposition', `attachment; filename="${apk.filename}"`);
       res.setHeader('Content-Length', String(apk.sizeBytes));
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
       res.status(200).send(apk.buffer);
     } catch (err) {
       res.status(500).json({
-        error: (err as Error).message || 'Failed to generate Universal APK',
+        error: (err as Error).message || 'Failed to build Universal APK package.',
       });
     }
   });
@@ -6581,15 +7532,30 @@ async function buildExpressApp(): Promise<express.Express> {
   const DEDICATED_SERVER_ROUTE_MAP: Record<string, string> = {
     reanime: 'reanime-server',
     'reanime-server': 'reanime-server',
+    server1: 'reanime-server',
+    'server-1': 'reanime-server',
+    'burg-server-1': 'reanime-server',
     hianime: 'hianime-server',
     'hianime-server': 'hianime-server',
+    server2: 'hianime-server',
+    'server-2': 'hianime-server',
+    'burg-server-2': 'hianime-server',
     anipm: 'anipm-server',
     'anipm-server': 'anipm-server',
+    server3: 'anipm-server',
+    'server-3': 'anipm-server',
+    'burg-server-3': 'anipm-server',
     animeembed: 'animeembed-server',
     'animeembed-server': 'animeembed-server',
+    server4: 'animeembed-server',
+    'server-4': 'animeembed-server',
+    'burg-server-4': 'animeembed-server',
     aniembedse: 'aniembed-se-server',
     'aniembed-se': 'aniembed-se-server',
     'aniembed-se-server': 'aniembed-se-server',
+    server5: 'aniembed-se-server',
+    'server-5': 'aniembed-se-server',
+    'burg-server-5': 'aniembed-se-server',
   };
 
   const resolveDedicatedServerParam = (rawKey?: string): string | null => {
@@ -6603,9 +7569,9 @@ async function buildExpressApp(): Promise<express.Express> {
       servers: [
         {
           id: 'reanime-server',
-          name: 'Reanime',
+          name: 'BURG Server 1',
           isFast: true,
-          tag: 'Fast',
+          tag: 'Primary',
           route: '/stream/reanime/{id}/{lang}/{episode}',
           watchRoute: '/api/watch/reanime',
           probeRoute: '/api/stream/probe/reanime',
@@ -6613,7 +7579,7 @@ async function buildExpressApp(): Promise<express.Express> {
         },
         {
           id: 'hianime-server',
-          name: 'HiAnime',
+          name: 'BURG Server 2',
           isFast: true,
           tag: 'Fast',
           route: '/stream/hianime/{id}/{lang}/{episode}',
@@ -6623,9 +7589,9 @@ async function buildExpressApp(): Promise<express.Express> {
         },
         {
           id: 'anipm-server',
-          name: 'AniPM',
+          name: 'BURG Server 3',
           isFast: true,
-          tag: 'Fast',
+          tag: 'HD',
           route: '/stream/anipm/{id}/{lang}/{episode}',
           watchRoute: '/api/watch/anipm',
           probeRoute: '/api/stream/probe/anipm',
@@ -6633,9 +7599,9 @@ async function buildExpressApp(): Promise<express.Express> {
         },
         {
           id: 'animeembed-server',
-          name: 'AnimeEmbed',
+          name: 'BURG Server 4',
           isFast: true,
-          tag: 'Fast',
+          tag: 'Mirror',
           route: '/stream/animeembed/{id}/{lang}/{episode}',
           watchRoute: '/api/watch/animeembed',
           probeRoute: '/api/stream/probe/animeembed',
@@ -6643,20 +7609,14 @@ async function buildExpressApp(): Promise<express.Express> {
         },
         {
           id: 'aniembed-se-server',
-          name: 'Aniembed.se',
+          name: 'BURG Server 5',
           isFast: true,
-          tag: 'Fast',
+          tag: 'Mirror',
           route: '/stream/aniembedse/{id}/{lang}/{episode}',
           watchRoute: '/api/watch/aniembedse',
           probeRoute: '/api/stream/probe/aniembedse',
           audioRoute: '/api/watch/audio-availability/aniembedse',
         },
-        { id: 'server1', name: 'Server 1 - HD', isFast: false, tag: 'Standard', watchRoute: '/api/watch/server1' },
-        { id: 'server2', name: 'Server 2 - Fast', isFast: true, tag: 'Fast', watchRoute: '/api/watch/server2' },
-        { id: 'server3', name: 'Server 3 - Backup', isFast: false, tag: 'Standard', watchRoute: '/api/watch/server3' },
-        { id: 'server4', name: 'MegaCloud', isFast: true, tag: 'Fast', watchRoute: '/api/watch/server4' },
-        { id: 'server5', name: 'VidStreaming', isFast: true, tag: 'Fast', watchRoute: '/api/watch/server5' },
-        { id: 'server6', name: 'UpCloud', isFast: true, tag: 'Fast', watchRoute: '/api/watch/server6' },
       ],
     });
   });
@@ -6774,37 +7734,43 @@ async function buildExpressApp(): Promise<express.Express> {
           anilistId: resolvedAniListId,
           episodeNumber: episodeNum,
         });
-        const tracks = mergeVerifiedAudioTracks([], aeAvail.hasSub, aeAvail.hasDub);
-        res.setHeader('Cache-Control', 'public, max-age=180');
-        res.json({
-          verified: aeAvail.verified && tracks.length > 0,
-          audioTracks: tracks,
-          hasHindiDub: false,
-        });
-        return;
+        if (aeAvail.verified) {
+          const tracks = mergeVerifiedAudioTracks([], aeAvail.hasSub, aeAvail.hasDub);
+          if (tracks.length > 0) {
+            res.setHeader('Cache-Control', 'public, max-age=180');
+            res.json({
+              verified: true,
+              audioTracks: tracks,
+              hasHindiDub: false,
+            });
+            return;
+          }
+        }
       } catch {
-        res.json({ verified: false, audioTracks: [], hasHindiDub: false });
-        return;
+        // Fall through to BURG native provider queue
       }
     }
 
-    if (serverName.includes('aniembed')) {
+    if (serverName.includes('aniembedse') || /aniembed[-.]?se/.test(serverName)) {
       try {
         const seAvail = await checkAniembedSeAudioAvailability({
           anilistId: resolvedAniListId,
           episodeNumber: episodeNum,
         });
-        const tracks = mergeVerifiedAudioTracks([], seAvail.hasSub, seAvail.hasDub);
-        res.setHeader('Cache-Control', 'public, max-age=180');
-        res.json({
-          verified: seAvail.verified && tracks.length > 0,
-          audioTracks: tracks,
-          hasHindiDub: false,
-        });
-        return;
+        if (seAvail.verified) {
+          const tracks = mergeVerifiedAudioTracks([], seAvail.hasSub, seAvail.hasDub);
+          if (tracks.length > 0) {
+            res.setHeader('Cache-Control', 'public, max-age=180');
+            res.json({
+              verified: true,
+              audioTracks: tracks,
+              hasHindiDub: false,
+            });
+            return;
+          }
+        }
       } catch {
-        res.json({ verified: false, audioTracks: [], hasHindiDub: false });
-        return;
+        // Fall through to BURG native provider queue
       }
     }
 
@@ -6833,14 +7799,16 @@ async function buildExpressApp(): Promise<express.Express> {
       const worker = await getAnivexaWorker();
       const baseProviders =
         isHiAnime
-          ? ['anikoto']
+          ? ['anikoto', 'reanime', 'anipm', 'anizone']
           : serverName.includes('anipm')
-            ? ['anipm']
+            ? ['anipm', 'reanime', 'anikoto', 'anizone']
             : serverName.includes('reanime')
-              ? ['reanime']
-              : serverName.includes('aniembed')
-                ? ['anizone']
-                : ['anipm', 'anikoto', 'reanime', 'anizone', 'senshi'];
+              ? ['reanime', 'anipm', 'anikoto', 'anizone']
+              : serverName.includes('animeembed')
+                ? ['kaa', 'animegg', 'reanime', 'anipm', 'anikoto']
+                : serverName.includes('aniembedse') || /aniembed[-.]?se/.test(serverName)
+                  ? ['anizone', 'reanime', 'anipm', 'anikoto']
+                  : ['reanime', 'anipm', 'anikoto', 'anizone'];
 
       const [subOk, dubOk] = await Promise.all([
         hasAnivexaAudioMode(worker, baseProviders, resolvedAniListId, episodeNum, 'sub', 2600),
@@ -7387,6 +8355,300 @@ async function buildExpressApp(): Promise<express.Express> {
     });
   });
 
+  // ── Smart TV Device Pairing (6-char temporary sync code, 10m TTL) ───────
+  interface TvPairingRecord {
+    code: string;
+    payloadJson: string;
+    createdAt: number;
+    expiresAt: number;
+  }
+  const TV_PAIR_TTL_MS = 10 * 60_000;
+  const tvPairingStore = new Map<string, TvPairingRecord>();
+  const TV_PAIR_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+  const pruneExpiredTvPairs = () => {
+    const now = Date.now();
+    for (const [key, rec] of tvPairingStore.entries()) {
+      if (rec.expiresAt <= now) {
+        tvPairingStore.delete(key);
+      }
+    }
+  };
+
+  app.post('/api/tv-link', (req: Request, res: Response) => {
+    pruneExpiredTvPairs();
+    const rawPayload = req.body?.payload;
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      res.status(400).json({ error: 'Invalid TV pairing payload.' });
+      return;
+    }
+
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(rawPayload);
+    } catch {
+      res.status(400).json({ error: 'Unable to serialize pairing payload.' });
+      return;
+    }
+
+    if (serialized.length > 1_500_000) {
+      res.status(413).json({ error: 'Library snapshot is too large for quick pairing. Use Backup (.json).' });
+      return;
+    }
+
+    let code = '';
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      let next = '';
+      for (let i = 0; i < 6; i += 1) {
+        next += TV_PAIR_CHARS[Math.floor(Math.random() * TV_PAIR_CHARS.length)];
+      }
+      if (!tvPairingStore.has(next)) {
+        code = next;
+        break;
+      }
+    }
+    if (!code) {
+      res.status(503).json({ error: 'Unable to allocate TV pairing code right now.' });
+      return;
+    }
+
+    if (tvPairingStore.size >= 200) {
+      const oldestKey = tvPairingStore.keys().next().value;
+      if (oldestKey) tvPairingStore.delete(oldestKey);
+    }
+
+    const now = Date.now();
+    const expiresAt = now + TV_PAIR_TTL_MS;
+    tvPairingStore.set(code, {
+      code,
+      payloadJson: serialized,
+      createdAt: now,
+      expiresAt,
+    });
+
+    res.json({
+      ok: true,
+      code,
+      expiresAt,
+    });
+  });
+
+  app.get('/api/tv-link/:code', (req: Request, res: Response) => {
+    pruneExpiredTvPairs();
+    const cleanCode = String(req.params.code || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 12);
+    if (cleanCode.length < 4) {
+      res.status(400).json({ error: 'Enter a valid 6-character TV pairing code.' });
+      return;
+    }
+    const record = tvPairingStore.get(cleanCode);
+    if (!record || record.expiresAt <= Date.now()) {
+      if (record) tvPairingStore.delete(cleanCode);
+      res.status(404).json({ error: 'Pairing code expired or not found. Generate a new code in Settings → Account.' });
+      return;
+    }
+    try {
+      const payload = JSON.parse(record.payloadJson);
+      res.json({
+        ok: true,
+        code: record.code,
+        expiresAt: record.expiresAt,
+        payload,
+      });
+    } catch {
+      res.status(500).json({ error: 'Stored pairing snapshot is corrupted.' });
+    }
+  });
+
+  // Web Push (background mobile notifications even when app is closed)
+  const fetchPushAiringEntries = async (): Promise<PushAiringScheduleEntry[]> => {
+    try {
+      const payload = await runDeduplicatedSync(
+        'sync:live-episodes',
+        2 * 60_000,
+        15 * 60_000,
+        async () => {
+          const nowSeconds = Math.floor(Date.now() / 1000);
+          const query = `
+            query ($now: Int) {
+              recentlyAired: Page(page: 1, perPage: 20) {
+                airingSchedules(sort: TIME_DESC, airingAt_lesser: $now) {
+                  id
+                  airingAt
+                  timeUntilAiring
+                  episode
+                  media {
+                    isAdult
+                    ${LEAN_SYNC_MEDIA_FIELDS}
+                  }
+                }
+              }
+              airingSoon: Page(page: 1, perPage: 10) {
+                airingSchedules(sort: TIME, airingAt_greater: $now) {
+                  id
+                  airingAt
+                  timeUntilAiring
+                  episode
+                  media {
+                    isAdult
+                    ${LEAN_SYNC_MEDIA_FIELDS}
+                  }
+                }
+              }
+            }
+          `;
+          const data = await runServerAniListGraphQL<{
+            recentlyAired?: { airingSchedules?: unknown[] };
+            airingSoon?: { airingSchedules?: unknown[] };
+          }>(query, { now: nowSeconds }, 4200);
+          if (!data) return null;
+          return {
+            source: 'AniList',
+            recentlyAired: data.recentlyAired?.airingSchedules ?? [],
+            airingSoon: data.airingSoon?.airingSchedules ?? [],
+          };
+        }
+      );
+      if (!payload) return [];
+      const rows = [
+        ...(Array.isArray(payload.recentlyAired) ? payload.recentlyAired : []),
+        ...(Array.isArray(payload.airingSoon) ? payload.airingSoon : []),
+      ] as Array<{
+        airingAt?: number;
+        episode?: number;
+        media?: {
+          id?: number;
+          isAdult?: boolean;
+          title?: { english?: string | null; romaji?: string | null };
+          coverImage?: { extraLarge?: string | null; large?: string | null };
+        };
+      }>;
+      const mapped: PushAiringScheduleEntry[] = [];
+      for (const row of rows) {
+        const m = row?.media;
+        if (!m || m.isAdult || !m.id || !row.episode || !row.airingAt) continue;
+        const title = String(m.title?.english || m.title?.romaji || `Anime #${m.id}`);
+        const poster = m.coverImage?.extraLarge || m.coverImage?.large || undefined;
+        mapped.push({
+          mediaId: `anilist-${m.id}`,
+          numericId: Number(m.id),
+          title,
+          episodeNumber: Number(row.episode),
+          airingAt: Number(row.airingAt),
+          poster: poster || undefined,
+        });
+      }
+      return mapped;
+    } catch {
+      return [];
+    }
+  };
+
+  let pushEvalInFlight = false;
+  const runPushEvaluationCycle = async () => {
+    if (pushEvalInFlight || getActivePushSubscriberCount() === 0) return;
+    pushEvalInFlight = true;
+    try {
+      const airingEntries = await fetchPushAiringEntries();
+      await dispatchDueBackgroundPushes(airingEntries);
+    } catch {
+      // Ignore transient upstream/push cycle errors
+    } finally {
+      pushEvalInFlight = false;
+    }
+  };
+
+  if (!isServerlessRuntime) {
+    const pushTimer = setInterval(() => {
+      void runPushEvaluationCycle();
+    }, 60_000);
+    pushTimer.unref?.();
+  }
+
+  app.get('/api/push/vapid-public-key', (_req: Request, res: Response) => {
+    const state = getVapidKeyState();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      publicKey: state.publicKeyBase64Url,
+      persistent: !state.ephemeral,
+      subscribers: getActivePushSubscriberCount(),
+    });
+  });
+
+  app.post('/api/push/subscribe', (req: Request, res: Response) => {
+    const sub = validatePushSubscriptionInput(req.body?.subscription);
+    if (!sub) {
+      res.status(400).json({ error: 'Invalid Web Push subscription payload or unsupported endpoint.' });
+      return;
+    }
+    const id = upsertPushSubscriber(sub, req.body?.prefs);
+    void runPushEvaluationCycle();
+    res.json({
+      ok: true,
+      id,
+      subscribers: getActivePushSubscriberCount(),
+    });
+  });
+
+  app.post('/api/push/unsubscribe', (req: Request, res: Response) => {
+    const url = validatePushEndpointUrl(req.body?.endpoint);
+    if (!url) {
+      res.status(400).json({ error: 'Invalid push endpoint.' });
+      return;
+    }
+    const removed = removePushSubscriber(url.toString());
+    res.json({ ok: true, removed });
+  });
+
+  app.post('/api/push/test', async (req: Request, res: Response) => {
+    const sub = validatePushSubscriptionInput(req.body?.subscription);
+    if (!sub) {
+      res.status(400).json({ error: 'Invalid Web Push subscription.' });
+      return;
+    }
+    const rawDelay = Number(req.body?.delayMs);
+    const delayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(15_000, Math.round(rawDelay))) : 0;
+    const payload = {
+      title: 'BURG. Mobile Notification',
+      body:
+        delayMs > 0
+          ? 'Background push delivered! Episode alerts will show on top even when the app is closed.'
+          : 'Mobile push notifications are active on your device.',
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: `burg-push-test-${Date.now()}`,
+      url: '/',
+    };
+
+    if (delayMs > 0) {
+      const timer = setTimeout(() => {
+        void sendWebPushNotification(sub, payload).then((result) => {
+          if (result.gone) {
+            removePushSubscriber(sub.endpoint);
+          }
+        });
+      }, delayMs);
+      timer.unref?.();
+      res.json({ ok: true, scheduled: true, delayMs });
+      return;
+    }
+
+    const result = await sendWebPushNotification(sub, payload);
+    if (result.gone) {
+      removePushSubscriber(sub.endpoint);
+    }
+    if (!result.ok) {
+      res.status(result.status >= 400 ? result.status : 502).json({
+        ok: false,
+        error: result.error || 'Push service rejected notification',
+      });
+      return;
+    }
+    res.json({ ok: true, status: result.status });
+  });
+
   return app;
 }
 
@@ -7456,8 +8718,6 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`BURG server listening on http://0.0.0.0:${PORT} (${isDev ? 'dev' : 'prod'})`);
-    // Pre-warm Anivexa worker and TLS/wreq module in background for instant first playback
-    void createApp().catch(() => {});
   });
 
   httpServer.on('error', (err) => {

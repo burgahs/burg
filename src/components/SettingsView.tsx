@@ -42,6 +42,7 @@ import { isCurrentUserDeveloperAdmin, isDeveloperGoogleUser } from '@/src/fireba
 import {
   CURRENT_APP_VERSION,
   DEFAULT_APP_UPDATE_CONFIG,
+  applyWaitingServiceWorkerUpdate,
   checkForAppUpdates,
   getLastUpdateCheckedAt,
   getLocalAppUpdateConfig,
@@ -76,6 +77,16 @@ import {
   type DetectedOsPlatform,
   type PlatformUiPreference,
 } from '@/src/utils/platform';
+import {
+  dispatchSystemNotification,
+  getNotificationPermissionState,
+  getWebPushCapabilityState,
+  isIosNeedingHomeScreenForNotifications,
+  requestBrowserNotificationPermission,
+  type AppNotificationItem,
+  type BrowserNotificationPermission,
+  type WebPushCapabilityState,
+} from '@/src/utils/notifications';
 import type {
   AniListViewerAccount,
   AppSettings,
@@ -84,6 +95,7 @@ import type {
   MediaTitle,
   ProfileWatchData,
   ViewerProfile,
+  WeeklyScheduleItem,
 } from '@/src/types';
 
 export type SettingsSectionId =
@@ -160,6 +172,9 @@ interface SettingsViewProps {
   profileDataById?: Record<string, ProfileWatchData>;
   savedTitleLookup?: Record<string, MediaTitle>;
   scheduleReminderIds?: string[];
+  scheduleItems?: WeeklyScheduleItem[];
+  notificationInbox?: AppNotificationItem[];
+  unreadNotificationCount?: number;
   watchedCount?: number;
   googleUser: GoogleUserAccount | null;
   isSigningInGoogle?: boolean;
@@ -169,6 +184,7 @@ interface SettingsViewProps {
   continueCount: number;
   catalogCount: number;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onResetSettings?: () => void;
   onUpdateQuality: (quality: '1080p' | '720p' | 'Auto') => void;
   onToggleAutoplay: () => void;
   onGoogleSignIn: () => void;
@@ -179,7 +195,16 @@ interface SettingsViewProps {
   onDisconnectMal: () => void;
   onOpenProfile?: () => void;
   onRefreshFeed: () => void;
+  onClearCache?: () => Promise<void> | void;
   onClearHistory: () => void;
+  onRemoveScheduleReminder?: (key: string) => void;
+  onMarkNotificationsRead?: () => void;
+  onClearNotifications?: () => void;
+  onRecordTestNotification?: (item: AppNotificationItem) => void;
+  onOpenNotificationMedia?: (mediaId: string) => void;
+  onOpenNotificationsCenter?: () => void;
+  onEnableMobilePush?: () => Promise<{ ok: boolean; subscribed: boolean; error?: string }>;
+  onTestBackgroundPush?: () => Promise<{ ok: boolean; error?: string }>;
   onRestoreBackup?: (
     payload: BurgBackupPayload,
     mode: BackupRestoreMode,
@@ -366,6 +391,9 @@ export function SettingsView({
   profileDataById = {},
   savedTitleLookup = {},
   scheduleReminderIds = [],
+  scheduleItems = [],
+  notificationInbox = [],
+  unreadNotificationCount = 0,
   watchedCount = 0,
   googleUser,
   isSigningInGoogle = false,
@@ -375,6 +403,7 @@ export function SettingsView({
   continueCount,
   catalogCount,
   onUpdateSettings,
+  onResetSettings,
   onUpdateQuality,
   onToggleAutoplay,
   onGoogleSignIn,
@@ -385,7 +414,16 @@ export function SettingsView({
   onDisconnectMal,
   onOpenProfile,
   onRefreshFeed,
+  onClearCache,
   onClearHistory,
+  onRemoveScheduleReminder,
+  onMarkNotificationsRead,
+  onClearNotifications,
+  onRecordTestNotification,
+  onOpenNotificationMedia,
+  onOpenNotificationsCenter,
+  onEnableMobilePush,
+  onTestBackgroundPush,
   onRestoreBackup,
   onOpenUpdateModal,
   onShowToast,
@@ -404,7 +442,33 @@ export function SettingsView({
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSub, setActiveSub] = useState<SettingsSectionId | null>(initialSection);
   const [lastSelected, setLastSelected] = useState<SettingsSectionId>(initialSection ?? 'player');
-  const [tvCode, setTvCode] = useState<number | null>(null);
+  const [tvCode, setTvCode] = useState<string | null>(null);
+  const [tvCodeExpiresAt, setTvCodeExpiresAt] = useState<number | null>(null);
+  const [isGeneratingTvCode, setIsGeneratingTvCode] = useState(false);
+  const [tvPairInput, setTvPairInput] = useState('');
+  const [isApplyingTvCode, setIsApplyingTvCode] = useState(false);
+  const [tvPairStatus, setTvPairStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [notifPermission, setNotifPermission] = useState<BrowserNotificationPermission>(() =>
+    getNotificationPermissionState()
+  );
+  const [isRequestingNotifPerm, setIsRequestingNotifPerm] = useState(false);
+  const [pushCapability, setPushCapability] = useState<WebPushCapabilityState>({
+    supported: false,
+    subscribed: false,
+    inIframe: false,
+    iosNeedsHomeScreen: false,
+  });
+  const [isTestingBgPush, setIsTestingBgPush] = useState(false);
+  const [storageStats, setStorageStats] = useState<{
+    localKb: number;
+    quotaUsedMb: number | null;
+    quotaTotalMb: number | null;
+  }>({ localKb: 0, quotaUsedMb: null, quotaTotalMb: null });
+  const [isClearingCache, setIsClearingCache] = useState(false);
+  const [confirmResetSettings, setConfirmResetSettings] = useState(false);
   const isAppDownloaded = useMemo(() => isInstalledAppEnvironment(), []);
   const activeAccentHex = sanitizeThemeHexColor(settings.themeColor, DEFAULT_THEME_COLOR);
   const [customHexDraft, setCustomHexDraft] = useState(activeAccentHex);
@@ -420,6 +484,52 @@ export function SettingsView({
       onConsumeInitialSection?.();
     }
   }, [initialSection, onConsumeInitialSection]);
+
+  useEffect(() => {
+    if (activeSub === 'notif') {
+      setNotifPermission(getNotificationPermissionState());
+      void getWebPushCapabilityState().then(setPushCapability);
+      if (unreadNotificationCount > 0) {
+        onMarkNotificationsRead?.();
+      }
+    }
+  }, [activeSub, unreadNotificationCount, onMarkNotificationsRead]);
+
+  useEffect(() => {
+    if (activeSub !== 'storage') return;
+    setConfirmResetSettings(false);
+    let localBytes = 0;
+    try {
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const k = window.localStorage.key(i) || '';
+        const v = window.localStorage.getItem(k) || '';
+        localBytes += (k.length + v.length) * 2;
+      }
+    } catch {
+      localBytes = 0;
+    }
+    const localKb = Math.max(1, Math.round(localBytes / 1024));
+    setStorageStats((prev) => ({ ...prev, localKb }));
+
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      navigator.storage
+        .estimate()
+        .then((est) => {
+          setStorageStats({
+            localKb,
+            quotaUsedMb:
+              typeof est.usage === 'number'
+                ? Math.round((est.usage / (1024 * 1024)) * 10) / 10
+                : null,
+            quotaTotalMb:
+              typeof est.quota === 'number'
+                ? Math.round(est.quota / (1024 * 1024))
+                : null,
+          });
+        })
+        .catch(() => {});
+    }
+  }, [activeSub, catalogCount, continueCount, myListCount]);
 
   // Backup & Restore UI state
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -662,19 +772,33 @@ export function SettingsView({
   const handleRunCheckForUpdates = async () => {
     setIsCheckingUpdate(true);
     setUpdateCheckError(null);
+    setUpdateCheckResult(null);
     try {
-      const res = await checkForAppUpdates({ respectSkipped: false });
+      const res = await checkForAppUpdates({ respectSkipped: false, silent: false });
       setUpdateCheckResult(res);
       setLastCheckedAt(res.checkedAt);
       if (res.hasUpdate) {
-        onShowToast?.(`New update available: v${res.latestVersion}`);
+        onShowToast?.(
+          res.updateSource === 'service-worker'
+            ? 'New web update ready — tap Refresh to apply'
+            : `New update available: v${res.latestVersion}`
+        );
       } else {
         onShowToast?.('You are on the latest version');
       }
     } catch (err) {
-      setUpdateCheckError((err as Error)?.message || 'Unable to check for updates right now.');
+      const msg = (err as Error)?.message || 'Unable to check for updates right now.';
+      setUpdateCheckError(msg);
+      onShowToast?.(msg);
     } finally {
       setIsCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyWebUpdate = async () => {
+    const applied = await applyWaitingServiceWorkerUpdate();
+    if (!applied && typeof window !== 'undefined') {
+      window.location.reload();
     }
   };
 
@@ -814,6 +938,7 @@ export function SettingsView({
             {filteredCategories.map((cat) => {
               const Icon = cat.icon;
               const isHighlighted = activeSub === cat.id || lastSelected === cat.id;
+              const showUnreadNotifDot = cat.id === 'notif' && unreadNotificationCount > 0;
               return (
                 <button
                   key={cat.id}
@@ -823,16 +948,26 @@ export function SettingsView({
                     setLastSelected(cat.id);
                     setActiveSub(cat.id);
                   }}
-                  className={`app-press flex flex-col items-center justify-center text-center py-3.5 px-2 rounded-xl transition-colors cursor-pointer active:bg-[#1a1a1a] hover:bg-[#121318] ${
+                  className={`app-press relative flex flex-col items-center justify-center text-center py-3.5 px-2 rounded-xl transition-colors cursor-pointer active:bg-[#1a1a1a] hover:bg-[#121318] ${
                     isHighlighted ? 'text-white' : 'text-zinc-200'
                   }`}
                 >
-                  <Icon
-                    className={`w-6 h-6 ${
-                      isHighlighted ? 'text-[#f47521]' : 'text-zinc-300'
-                    }`}
-                    strokeWidth={1.75}
-                  />
+                  <div className="relative">
+                    <Icon
+                      className={`w-6 h-6 ${
+                        isHighlighted ? 'text-[#f47521]' : 'text-zinc-300'
+                      }`}
+                      strokeWidth={1.75}
+                    />
+                    {showUnreadNotifDot && (
+                      <span
+                        aria-label={`${unreadNotificationCount} unread notifications`}
+                        className="absolute -top-1 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-[#f47521] text-black text-[9px] font-extrabold flex items-center justify-center leading-none"
+                      >
+                        {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
+                      </span>
+                    )}
+                  </div>
                   <b className="text-[12.5px] sm:text-[13px] font-semibold mt-2 leading-tight block">
                     {cat.name}
                   </b>
@@ -1255,9 +1390,9 @@ export function SettingsView({
                   />
                   <PlayerOptionCard
                     title="Buffer size"
-                    description="How far ahead the player preloads in memory"
+                    description="How many seconds ahead the player preloads in memory"
                     value={settings.bufferSize}
-                    options={['Automatic', 'Small', 'Medium', 'Large'] as const}
+                    options={['Automatic', '5s', '10s', '20s', '30s', '60s'] as const}
                     onSelect={(bufferSize) => onUpdateSettings({ bufferSize })}
                   />
                   <PlayerOptionCard
@@ -1407,30 +1542,407 @@ export function SettingsView({
 
 
 
-              {activeSub === 'notif' && (
-                <>
-                  <ToggleSwitch
-                    checked={settings.newEpisodeAlerts}
-                    label="New Episode Alerts"
-                    description="Notify when titles in My List release a new episode"
-                    onToggle={() =>
-                      onUpdateSettings({
-                        newEpisodeAlerts: !settings.newEpisodeAlerts,
-                      })
+              {activeSub === 'notif' && (() => {
+                const iosNeedsInstall =
+                  pushCapability.iosNeedsHomeScreen || isIosNeedingHomeScreenForNotifications();
+                const handleAskNotifPerm = async () => {
+                  setIsRequestingNotifPerm(true);
+                  const pushRes = onEnableMobilePush
+                    ? await onEnableMobilePush()
+                    : { ok: false, subscribed: false, error: undefined };
+                  const result = getNotificationPermissionState();
+                  setNotifPermission(result);
+                  const updatedCap = await getWebPushCapabilityState();
+                  setPushCapability(updatedCap);
+                  setIsRequestingNotifPerm(false);
+                  if (result === 'granted') {
+                    onShowToast?.(
+                      updatedCap.subscribed || pushRes.subscribed
+                        ? 'Mobile background push & alerts active'
+                        : pushRes.error || 'Device notifications enabled'
+                    );
+                  } else if (result === 'denied') {
+                    onShowToast?.('Notifications blocked in browser settings');
+                  } else if (result === 'unsupported') {
+                    onShowToast?.('In-app alerts active (install PWA on phone for top-bar push)');
+                  } else if (pushRes.error) {
+                    onShowToast?.(pushRes.error);
+                  }
+                };
+
+                const handleSendTestAlert = async () => {
+                  triggerHaptic('light');
+                  const item: AppNotificationItem = {
+                    id: `test-${Date.now()}`,
+                    kind: 'test',
+                    title: 'BURG Notifications Ready',
+                    body: 'You will get alerts when tracked anime or scheduled episodes air.',
+                    createdAt: Date.now(),
+                    read: true,
+                  };
+                  onRecordTestNotification?.(item);
+                  let sentSystem = false;
+                  if (notifPermission === 'default') {
+                    const perm = await requestBrowserNotificationPermission();
+                    setNotifPermission(perm);
+                    if (perm === 'granted') {
+                      if (onEnableMobilePush) {
+                        void onEnableMobilePush().then(() => {
+                          void getWebPushCapabilityState().then(setPushCapability);
+                        });
+                      }
+                      sentSystem = await dispatchSystemNotification({
+                        title: item.title,
+                        body: item.body,
+                        tag: 'burg-test-alert',
+                      });
                     }
-                  />
-                  <ToggleSwitch
-                    checked={settings.liveAiringReminders}
-                    label="Live Airing Schedule"
-                    description="Show upcoming simulcast countdown badges on Home"
-                    onToggle={() =>
-                      onUpdateSettings({
-                        liveAiringReminders: !settings.liveAiringReminders,
-                      })
-                    }
-                  />
-                </>
-              )}
+                  } else if (notifPermission === 'granted') {
+                    sentSystem = await dispatchSystemNotification({
+                      title: item.title,
+                      body: item.body,
+                      tag: 'burg-test-alert',
+                    });
+                  }
+                  onShowToast?.(
+                    sentSystem
+                      ? 'Test alert sent to your device & Notification Inbox'
+                      : 'Test alert added (in-app notifications working)'
+                  );
+                };
+
+                const handleTestClosedAppPush = async () => {
+                  if (!onTestBackgroundPush) return;
+                  triggerHaptic('light');
+                  setIsTestingBgPush(true);
+                  const res = await onTestBackgroundPush();
+                  setNotifPermission(getNotificationPermissionState());
+                  const updatedCap = await getWebPushCapabilityState();
+                  setPushCapability(updatedCap);
+                  setIsTestingBgPush(false);
+                  if (res.ok) {
+                    onShowToast?.(
+                      'Push queued for 5s! Minimize or close BURG now — notification will show on top'
+                    );
+                  } else {
+                    onShowToast?.(
+                      res.error || 'Enable notifications or install BURG app to receive closed-app push'
+                    );
+                  }
+                };
+
+                const scheduleItemMap = new Map(
+                  scheduleItems.map((it) => [`${it.media.id}-${it.episodeNumber}`, it])
+                );
+
+                return (
+                  <div className="space-y-3 pt-3">
+                    {onOpenNotificationsCenter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          onOpenNotificationsCenter();
+                        }}
+                        style={{
+                          borderColor: 'rgba(var(--burg-accent-rgb, 244, 117, 33), 0.34)',
+                          backgroundColor: 'rgba(var(--burg-accent-rgb, 244, 117, 33), 0.1)',
+                        }}
+                        className="app-press w-full rounded-2xl border p-3.5 flex items-center justify-between gap-3 text-left transition-colors hover:brightness-110 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: 'var(--burg-accent, #f47521)',
+                              color: 'var(--burg-accent-fg, #000000)',
+                            }}
+                          >
+                            <Bell className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">
+                              Open Notifications Center
+                            </p>
+                            <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                              {unreadNotificationCount > 0
+                                ? `${unreadNotificationCount} unread alerts · ${notificationInbox.length} total`
+                                : `${notificationInbox.length} alerts & upcoming episode drops`}
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronRight
+                          className="w-4 h-4 shrink-0"
+                          style={{ color: 'var(--burg-accent, #f47521)' }}
+                        />
+                      </button>
+                    )}
+
+                    {/* Device Permission & Mobile Background Push Card */}
+                    <div className="rounded-2xl bg-[#111216] border border-zinc-800 p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-bold text-white">Mobile &amp; Device Push</p>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                                pushCapability.subscribed && notifPermission === 'granted'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                  : notifPermission === 'granted'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : notifPermission === 'denied'
+                                      ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                      : notifPermission === 'default'
+                                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                        : 'bg-zinc-800 text-zinc-300 border border-zinc-700'
+                              }`}
+                            >
+                              {pushCapability.subscribed && notifPermission === 'granted'
+                                ? 'Background Push Active'
+                                : notifPermission === 'granted'
+                                  ? 'Allowed'
+                                  : notifPermission === 'denied'
+                                    ? 'Blocked in Browser'
+                                    : notifPermission === 'default'
+                                      ? 'Permission Needed'
+                                      : 'In-App Only'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400 mt-1 leading-relaxed">
+                            {pushCapability.subscribed && notifPermission === 'granted'
+                              ? 'Top-bar mobile notifications work even when BURG is minimized or closed.'
+                              : notifPermission === 'granted'
+                                ? 'Device notifications are allowed. Tap below to verify closed-app mobile push.'
+                                : notifPermission === 'denied'
+                                  ? 'Browser permission is blocked. Open browser Site Settings → Notifications → Allow for mobile top-bar alerts.'
+                                  : iosNeedsInstall
+                                    ? 'On iPhone/iPad, tap Share → Add to Home Screen first to receive mobile top-bar notifications when closed.'
+                                    : pushCapability.inIframe
+                                      ? 'You are viewing inside a preview frame. Install the app or open the direct URL on your phone for closed-app mobile push.'
+                                      : 'Enable mobile push so new episodes and reminders appear at the top of your phone even when the app is closed.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {(notifPermission === 'default' ||
+                          (notifPermission === 'granted' &&
+                            pushCapability.supported &&
+                            !pushCapability.subscribed)) && (
+                          <button
+                            type="button"
+                            disabled={isRequestingNotifPerm}
+                            onClick={() => void handleAskNotifPerm()}
+                            className="app-press min-h-[38px] px-3.5 rounded-xl bg-[#f47521] hover:bg-[#ff8638] text-black text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            {isRequestingNotifPerm ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Bell className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {notifPermission === 'granted'
+                                ? 'Connect Background Push'
+                                : 'Allow Mobile Notifications'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleSendTestAlert()}
+                          className="app-press min-h-[38px] px-3.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-[#f47521]" />
+                          <span>Send Test Now</span>
+                        </button>
+                        {onTestBackgroundPush && notifPermission !== 'denied' && (
+                          <button
+                            type="button"
+                            disabled={isTestingBgPush}
+                            onClick={() => void handleTestClosedAppPush()}
+                            className="app-press min-h-[38px] px-3.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                          >
+                            {isTestingBgPush ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f47521]" />
+                            ) : (
+                              <Bell className="w-3.5 h-3.5 text-emerald-400" />
+                            )}
+                            <span>Test Closed-App Push (5s)</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {!isAppDownloaded && (
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80">
+                          <span className="text-[11px] text-zinc-400">
+                            For best background mobile delivery, install BURG to your home screen.
+                          </span>
+                          <PWAInstallButton />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Alert Toggles */}
+                    <div className="rounded-2xl bg-[#111216] border border-zinc-800 px-3.5">
+                      <ToggleSwitch
+                        checked={settings.newEpisodeAlerts}
+                        label="New Episode Alerts"
+                        description="Push notifications when titles in My List, Continue Watching, AniList, or MAL drop a new episode"
+                        onToggle={() => {
+                          const next = !settings.newEpisodeAlerts;
+                          onUpdateSettings({ newEpisodeAlerts: next });
+                          if (next) {
+                            if (onEnableMobilePush) {
+                              void onEnableMobilePush().then(() => {
+                                setNotifPermission(getNotificationPermissionState());
+                                void getWebPushCapabilityState().then(setPushCapability);
+                              });
+                            } else if (getNotificationPermissionState() === 'default') {
+                              void requestBrowserNotificationPermission().then(setNotifPermission);
+                            }
+                          }
+                        }}
+                      />
+                      <ToggleSwitch
+                        checked={settings.liveAiringReminders}
+                        label="Live Airing Reminders & Badges"
+                        description="Push reminders 15m before & at air time for Schedule bells + show Home live badges"
+                        onToggle={() => {
+                          const next = !settings.liveAiringReminders;
+                          onUpdateSettings({ liveAiringReminders: next });
+                          if (next) {
+                            if (onEnableMobilePush) {
+                              void onEnableMobilePush().then(() => {
+                                setNotifPermission(getNotificationPermissionState());
+                                void getWebPushCapabilityState().then(setPushCapability);
+                              });
+                            } else if (getNotificationPermissionState() === 'default') {
+                              void requestBrowserNotificationPermission().then(setNotifPermission);
+                            }
+                          }
+                        }}
+                      />
+                    </div>
+
+                    {/* Active Scheduled Reminders */}
+                    <div className="rounded-2xl bg-[#111216] border border-zinc-800 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                          Schedule Reminders ({scheduleReminderIds.length})
+                        </p>
+                      </div>
+                      {scheduleReminderIds.length === 0 ? (
+                        <p className="text-xs text-zinc-500">
+                          No reminders set yet. Tap the bell icon on any show in Schedule to get notified before it airs.
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {scheduleReminderIds.map((remKey) => {
+                            const matched = scheduleItemMap.get(remKey);
+                            const fallbackSep = remKey.lastIndexOf('-');
+                            const mediaId =
+                              matched?.media.id ??
+                              (fallbackSep > 0 ? remKey.slice(0, fallbackSep) : remKey);
+                            const epLabel =
+                              matched?.episodeNumber ??
+                              (fallbackSep > 0 ? remKey.slice(fallbackSep + 1) : '');
+                            const savedObj = savedTitleLookup[mediaId];
+                            const labelTitle =
+                              matched?.media.title ?? savedObj?.title ?? mediaId;
+                            const airTimeLabel = matched
+                              ? new Date(matched.airingAt * 1000).toLocaleString([], {
+                                  weekday: 'short',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })
+                              : 'Scheduled';
+                            return (
+                              <div
+                                key={remKey}
+                                className="flex items-center justify-between gap-2.5 rounded-xl bg-[#0b0c10] border border-zinc-800/80 px-3 py-2"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenNotificationMedia?.(mediaId)}
+                                  className="min-w-0 text-left flex-1 cursor-pointer"
+                                >
+                                  <p className="text-xs font-bold text-white truncate">
+                                    {labelTitle}
+                                  </p>
+                                  <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                                    {epLabel ? `Ep ${epLabel} · ` : ''}
+                                    {airTimeLabel}
+                                  </p>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onRemoveScheduleReminder?.(remKey)}
+                                  className="min-h-[30px] px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-semibold text-zinc-300 hover:text-white cursor-pointer shrink-0"
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Recent Alerts Inbox */}
+                    <div className="rounded-2xl bg-[#111216] border border-zinc-800 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                          Recent Alerts ({notificationInbox.length})
+                        </p>
+                        {notificationInbox.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onClearNotifications?.()}
+                            className="text-[11px] font-semibold text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            Clear All
+                          </button>
+                        )}
+                      </div>
+                      {notificationInbox.length === 0 ? (
+                        <p className="text-xs text-zinc-500">
+                          No recent episode alerts yet. Tap &ldquo;Send Test Notification&rdquo; above to verify alerts on your device.
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {notificationInbox.map((alertItem) => (
+                            <button
+                              key={alertItem.id}
+                              type="button"
+                              onClick={() => {
+                                if (alertItem.mediaId) {
+                                  onOpenNotificationMedia?.(alertItem.mediaId);
+                                }
+                              }}
+                              className="w-full text-left rounded-xl bg-[#0b0c10] hover:bg-zinc-900/90 border border-zinc-800/80 px-3 py-2.5 flex items-start justify-between gap-2.5 cursor-pointer transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-white truncate">
+                                  {alertItem.title}
+                                </p>
+                                <p className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
+                                  {alertItem.body}
+                                </p>
+                              </div>
+                              <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                                {new Date(alertItem.createdAt).toLocaleTimeString([], {
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {activeSub === 'audio' && (
                 <>
@@ -1744,19 +2256,187 @@ export function SettingsView({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => setTvCode(Math.floor(1000 + Math.random() * 9000))}
-                    className="w-full min-h-[44px] px-3.5 flex items-center justify-between rounded-xl bg-[#111216] hover:bg-[#191b22] border border-zinc-800 cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-zinc-200">
-                      <Monitor className="w-4 h-4 text-[#f47521]" />
-                      {tvCode ? `TV Pairing Code: ${tvCode}` : 'Link a TV Device'}
-                    </span>
-                    <span className="font-mono text-xs font-bold text-[#f47521]">
-                      {tvCode ? 'Refresh' : 'Get Code'}
-                    </span>
-                  </button>
+                  <div className="rounded-2xl bg-[#111216] border border-zinc-800 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Monitor className="w-4 h-4 text-[#f47521] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-[13px] font-bold text-white">Link a TV or Second Device</p>
+                          <p className="text-[11px] text-zinc-400">
+                            Sync your profiles, My List, progress, and settings with a 6-character code
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isGeneratingTvCode}
+                        onClick={async () => {
+                          setTvPairStatus(null);
+                          setIsGeneratingTvCode(true);
+                          try {
+                            const payload = buildCurrentBackupPayload();
+                            const res = await fetch('/api/tv-link', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ payload }),
+                            });
+                            const json = (await res.json().catch(() => null)) as {
+                              ok?: boolean;
+                              code?: string;
+                              expiresAt?: number;
+                              error?: string;
+                            } | null;
+                            if (!res.ok || !json?.ok || !json.code) {
+                              throw new Error(json?.error || 'Unable to generate TV pairing code.');
+                            }
+                            setTvCode(json.code);
+                            setTvCodeExpiresAt(json.expiresAt ?? null);
+                            setTvPairStatus({
+                              type: 'success',
+                              text: `Code ${json.code} ready (valid for 10 min). Enter it on your TV or open the pair link.`,
+                            });
+                            onShowToast?.(`TV Pairing Code: ${json.code}`);
+                          } catch (err) {
+                            setTvPairStatus({
+                              type: 'error',
+                              text: (err as Error)?.message || 'Unable to generate pairing code.',
+                            });
+                          } finally {
+                            setIsGeneratingTvCode(false);
+                          }
+                        }}
+                        className="app-press min-h-[38px] px-3.5 rounded-xl bg-[#f47521] hover:bg-[#ff8638] text-black text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        {isGeneratingTvCode ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Monitor className="w-3.5 h-3.5" />
+                        )}
+                        <span>{tvCode ? 'Generate New Code' : 'Generate Pairing Code'}</span>
+                      </button>
+
+                      {tvCode && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(tvCode);
+                              onShowToast?.(`Copied TV code ${tvCode}`);
+                            }}
+                            className="app-press min-h-[38px] px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-mono font-bold text-[#f47521] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>{tvCode}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const url =
+                                typeof window !== 'undefined'
+                                  ? `${window.location.origin}/?tvPair=${encodeURIComponent(tvCode)}`
+                                  : `/?tvPair=${encodeURIComponent(tvCode)}`;
+                              void navigator.clipboard?.writeText(url);
+                              onShowToast?.('Copied instant TV pairing link');
+                            }}
+                            className="app-press min-h-[38px] px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Share2 className="w-3.5 h-3.5 text-[#f47521]" />
+                            <span>Copy Pair Link</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    {tvCode && tvCodeExpiresAt && (
+                      <p className="text-[11px] font-mono text-zinc-400">
+                        Active Code: <span className="text-white font-bold">{tvCode}</span> · Expires at{' '}
+                        {new Date(tvCodeExpiresAt).toLocaleTimeString([], {
+                          hour: 'numeric',
+                          minute: '2-digit',
+                        })}
+                      </p>
+                    )}
+
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const clean = tvPairInput
+                          .trim()
+                          .toUpperCase()
+                          .replace(/[^A-Z0-9]/g, '');
+                        if (clean.length < 4) {
+                          setTvPairStatus({
+                            type: 'error',
+                            text: 'Enter the 6-character code generated on your phone or PC.',
+                          });
+                          return;
+                        }
+                        setTvPairStatus(null);
+                        setIsApplyingTvCode(true);
+                        try {
+                          const res = await fetch(`/api/tv-link/${encodeURIComponent(clean)}`);
+                          const json = (await res.json().catch(() => null)) as {
+                            ok?: boolean;
+                            payload?: unknown;
+                            error?: string;
+                          } | null;
+                          if (!res.ok || !json?.ok || !json.payload) {
+                            throw new Error(json?.error || 'Code expired or not found.');
+                          }
+                          const parsed = parseAndValidateBackup(
+                            JSON.stringify(json.payload),
+                            settings
+                          );
+                          onRestoreBackup?.(parsed.payload, 'merge', true);
+                          setTvPairInput('');
+                          setTvPairStatus({
+                            type: 'success',
+                            text: `Linked device cleanly (${parsed.summary.myListCount} My List · ${parsed.summary.continueWatchingCount} In Progress).`,
+                          });
+                        } catch (err) {
+                          setTvPairStatus({
+                            type: 'error',
+                            text: (err as Error)?.message || 'Unable to link with that code.',
+                          });
+                        } finally {
+                          setIsApplyingTvCode(false);
+                        }
+                      }}
+                      className="pt-2 border-t border-zinc-800/80 flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        maxLength={12}
+                        value={tvPairInput}
+                        onChange={(e) => setTvPairInput(e.target.value.toUpperCase())}
+                        placeholder="Enter pairing code (e.g. A7K9P2)"
+                        aria-label="Enter TV pairing code"
+                        className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-[#0b0c10] border border-zinc-800 focus:border-[#f47521] text-xs font-mono text-white uppercase placeholder:text-zinc-600 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isApplyingTvCode}
+                        className="app-press h-10 px-3.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+                      >
+                        {isApplyingTvCode && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f47521]" />}
+                        <span>Link Device</span>
+                      </button>
+                    </form>
+
+                    {tvPairStatus && (
+                      <p
+                        role="status"
+                        className={`text-xs font-semibold ${
+                          tvPairStatus.type === 'success' ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {tvPairStatus.text}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1764,9 +2444,13 @@ export function SettingsView({
                 <>
                   <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800/80">
                     <div>
-                      <p className="text-[13px] font-semibold text-white">Library Summary</p>
+                      <p className="text-[13px] font-semibold text-white">Library &amp; Local Storage</p>
                       <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
-                        {myListCount} My List · {continueCount} In Progress
+                        {myListCount} My List · {continueCount} In Progress · {watchedCount} Watched ·{' '}
+                        {storageStats.localKb} KB saved
+                        {storageStats.quotaUsedMb !== null
+                          ? ` · ${storageStats.quotaUsedMb} MB browser cache`
+                          : ''}
                       </p>
                     </div>
                   </div>
@@ -1777,13 +2461,34 @@ export function SettingsView({
                         {catalogCount.toLocaleString()} titles cached
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onRefreshFeed}
-                      className="min-h-[32px] px-3 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
-                    >
-                      Refresh
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={onRefreshFeed}
+                        className="min-h-[32px] px-3 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                      {onClearCache && (
+                        <button
+                          type="button"
+                          disabled={isClearingCache}
+                          onClick={async () => {
+                            triggerHaptic('medium');
+                            setIsClearingCache(true);
+                            try {
+                              await onClearCache();
+                              setStorageStats((prev) => ({ ...prev, quotaUsedMb: 0 }));
+                            } finally {
+                              setIsClearingCache(false);
+                            }
+                          }}
+                          className="min-h-[32px] px-3 rounded-full bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                        >
+                          {isClearingCache ? 'Clearing...' : 'Clear Cache'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800/80">
                     <div>
@@ -1794,7 +2499,7 @@ export function SettingsView({
                     </div>
                     <button
                       type="button"
-                      disabled={continueCount === 0}
+                      disabled={continueCount === 0 && watchedCount === 0}
                       onClick={() => {
                         triggerHaptic('medium');
                         onClearHistory();
@@ -1818,6 +2523,46 @@ export function SettingsView({
                     }
                     onSelect={(performanceMode) => onUpdateSettings({ performanceMode })}
                   />
+                  {onResetSettings && (
+                    <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800/80">
+                      <div>
+                        <p className="text-[13px] font-semibold text-white">Reset App Settings</p>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Restore Player, Subtitles, Notifications, Audio &amp; Theme to defaults (keeps library)
+                        </p>
+                      </div>
+                      {confirmResetSettings ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('medium');
+                              onResetSettings();
+                              setConfirmResetSettings(false);
+                            }}
+                            className="min-h-[32px] px-3 rounded-full bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer"
+                          >
+                            Confirm Reset
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmResetSettings(false)}
+                            className="min-h-[32px] px-2.5 rounded-full bg-zinc-900 border border-zinc-700 text-[11px] font-semibold text-zinc-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetSettings(true)}
+                          className="min-h-[32px] px-3 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-semibold text-zinc-200 cursor-pointer shrink-0"
+                        >
+                          Reset Defaults
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2335,7 +3080,39 @@ export function SettingsView({
                     </div>
 
                     {updateCheckError && (
-                      <p className="text-xs font-semibold text-rose-400">{updateCheckError}</p>
+                      <div
+                        role="alert"
+                        className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-start gap-2.5 text-xs">
+                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <p className="font-bold text-white">Update Check Failed</p>
+                            <p className="text-rose-200/90 text-[11px] leading-relaxed mt-0.5">
+                              {updateCheckError}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isCheckingUpdate}
+                          onClick={() => void handleRunCheckForUpdates()}
+                          className="app-press min-h-[38px] px-3.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Try Again</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {updateCheckResult?.warning && (
+                      <div
+                        role="status"
+                        className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 flex items-start gap-2 text-[11px] text-amber-200"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                        <span>{updateCheckResult.warning}</span>
+                      </div>
                     )}
 
                     {updateCheckResult && !updateCheckResult.hasUpdate && (
@@ -2362,7 +3139,9 @@ export function SettingsView({
                           <Sparkles className="w-4 h-4 text-[#f47521] shrink-0 mt-0.5" />
                           <div className="min-w-0">
                             <p className="text-xs font-extrabold text-white">
-                              New update available: v{updateCheckResult.latestVersion}
+                              {updateCheckResult.updateSource === 'service-worker'
+                                ? `Web update ready for v${updateCheckResult.latestVersion}`
+                                : `New update available: v${updateCheckResult.latestVersion}`}
                             </p>
                             <ul className="mt-1 space-y-1">
                               {parseWhatsNewList(updateCheckResult.releaseNotes).map((line, i) => (
@@ -2374,15 +3153,26 @@ export function SettingsView({
                             </ul>
                           </div>
                         </div>
-                        {onOpenUpdateModal && (
+                        {updateCheckResult.updateSource === 'service-worker' ? (
                           <button
                             type="button"
-                            onClick={() => onOpenUpdateModal(updateCheckResult)}
+                            onClick={() => void handleApplyWebUpdate()}
                             className="app-press w-full min-h-[40px] px-3.5 rounded-xl bg-[#f47521] hover:bg-[#ff8638] text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                           >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Download &amp; Update</span>
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Refresh to Apply Update</span>
                           </button>
+                        ) : (
+                          onOpenUpdateModal && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenUpdateModal(updateCheckResult)}
+                              className="app-press w-full min-h-[40px] px-3.5 rounded-xl bg-[#f47521] hover:bg-[#ff8638] text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Download &amp; Update</span>
+                            </button>
+                          )
                         )}
                       </div>
                     )}

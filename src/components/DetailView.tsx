@@ -325,7 +325,8 @@ export function DetailView({
           <div className="min-w-0 flex-1">
             <p className="text-base font-bold text-white truncate">{activeTitle.title}</p>
             <p className="text-xs text-zinc-400 truncate">
-              {activeTitle.category} · {activeTitle.year} ·{' '}
+              {activeTitle.category}
+              {activeTitle.year > 0 ? ` · ${activeTitle.year}` : ''} ·{' '}
               {activeTitle.isLiveAniList ? 'AniList Live' : 'Catalog'}
             </p>
           </div>

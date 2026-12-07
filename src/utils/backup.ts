@@ -120,8 +120,7 @@ function sanitizeSavedTitle(raw: unknown, keyId: string): MediaTitle | null {
   const id = sanitizeId(obj.id ?? keyId, '');
   const title = safeString(obj.title, 200);
   if (!id || !title) return null;
-  const category =
-    obj.category === 'Movie' || obj.category === 'Tv Show' ? obj.category : 'Series';
+  const category = obj.category === 'Movie' ? 'Movie' : 'Series';
   const genres = Array.isArray(obj.genres)
     ? obj.genres
         .map((g) => safeString(g, 40))

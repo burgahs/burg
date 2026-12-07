@@ -91,12 +91,7 @@ export function getConfiguredHiAnimeApiBase(): string {
 }
 
 export function hasExternalHiAnimeApiConfigured(): boolean {
-  const explicit = (process.env.HIANIME_API_URL || '').trim();
-  if (explicit) return true;
-  const isServerless = Boolean(
-    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
-  );
-  return !isServerless;
+  return Boolean((process.env.HIANIME_API_URL || '').trim());
 }
 
 function isExternalApiCoolingDown(): boolean {
@@ -162,7 +157,7 @@ async function fetchAniListTitlesForHiAnime(
 
   if (/^\d+$/.test(cleanId)) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), hint?.title || hint?.englishTitle ? 1500 : 2800);
     try {
       const query = `
         query ($id: Int) {
@@ -241,7 +236,12 @@ async function fetchExternalJson<T = unknown>(
   timeoutMs = 4500
 ): Promise<T | null> {
   const controller = new AbortController();
-  const effectiveTimeout = isExternalApiCoolingDown() ? 900 : timeoutMs;
+  const hasExplicitUrl = Boolean((process.env.HIANIME_API_URL || '').trim());
+  const effectiveTimeout = isExternalApiCoolingDown()
+    ? 600
+    : !hasExplicitUrl && baseUrl === DEFAULT_HIANIME_API_URL
+      ? Math.min(timeoutMs, 650)
+      : timeoutMs;
   const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   try {
     const res = await fetch(`${baseUrl}${pathAndQuery}`, {
@@ -333,40 +333,32 @@ async function resolveExternalSeries(
 
   const queries = Array.from(
     new Set([meta.englishTitle, meta.title, ...meta.synonyms].filter((s): s is string => Boolean(s && s.trim())))
-  ).slice(0, 3);
+  ).slice(0, 2);
 
   const collected = new Map<string, HiAnimeSearchCandidate>();
-  for (const q of queries) {
-    if (isExternalApiCoolingDown() && collected.size === 0) {
-      return null;
-    }
-    const paths = [
-      `/api/v1/search?keyword=${encodeURIComponent(q)}`,
-      `/api/v2/hianime/search?q=${encodeURIComponent(q)}`,
-    ];
-    let items: HiAnimeSearchCandidate[] = [];
-    for (const p of paths) {
-      const json = await fetchExternalJson(baseUrl, p, 3200);
-      if (json) {
-        items = parseSearchCandidates(json);
-        if (items.length > 0) break;
+  const queryLists = await Promise.all(
+    queries.map(async (q) => {
+      if (isExternalApiCoolingDown()) return [] as HiAnimeSearchCandidate[];
+      const paths = [
+        `/api/v1/search?keyword=${encodeURIComponent(q)}`,
+        `/api/v2/hianime/search?q=${encodeURIComponent(q)}`,
+      ];
+      for (const p of paths) {
+        const json = await fetchExternalJson(baseUrl, p, 2400);
+        if (json) {
+          const items = parseSearchCandidates(json);
+          if (items.length > 0) return items;
+        }
+        if (isExternalApiCoolingDown()) return [] as HiAnimeSearchCandidate[];
       }
-      if (isExternalApiCoolingDown()) return null;
-    }
+      return [] as HiAnimeSearchCandidate[];
+    })
+  );
+  for (const items of queryLists) {
     for (const cand of items) {
       if (!collected.has(cand.id)) {
         collected.set(cand.id, cand);
       }
-    }
-    if (collected.size > 0) {
-      const earlyBest = [...collected.values()].find(
-        (c) =>
-          Math.max(
-            computeTitleScore(c.title, queries),
-            computeTitleScore(c.alternativeTitle || c.jname || '', queries)
-          ) >= 0.94
-      );
-      if (earlyBest) break;
     }
   }
 
@@ -652,38 +644,41 @@ export async function resolveExternalHiAnimeStream(params: {
     ])
   ).slice(0, 3);
 
-  for (const srvName of serverCandidates) {
-    const streamPaths = [
-      `/api/v1/stream?id=${encodeURIComponent(matchedEp.id)}&server=${encodeURIComponent(srvName)}&type=${params.audioMode}`,
-      `/api/v2/hianime/episode/sources?animeEpisodeId=${encodeURIComponent(matchedEp.id)}&server=${encodeURIComponent(srvName)}&category=${params.audioMode}`,
-    ];
-    for (const streamPath of streamPaths) {
-      const json = await fetchExternalJson(baseUrl, streamPath, 5500);
-      const parsed = parseStreamResponsePayload(json);
-      if (parsed) {
-        return {
-          provider: 'hianime-api',
-          apiBase: baseUrl,
-          animeId: series.id,
-          animeTitle: series.title,
-          episodeId: matchedEp.id,
-          serverName: srvName,
-          audioMode: params.audioMode,
-          streamUrl: parsed.streamUrl,
-          referer: parsed.referer,
-          subtitles: parsed.subtitles,
-          intro: parsed.intro,
-          outro: parsed.outro,
-          hasSub,
-          hasDub,
-          latencyMs: Date.now() - startedAt,
-        };
+  const winner = await Promise.any(
+    serverCandidates.map(async (srvName): Promise<HiAnimeResolvedExternalStream> => {
+      const streamPaths = [
+        `/api/v1/stream?id=${encodeURIComponent(matchedEp.id)}&server=${encodeURIComponent(srvName)}&type=${params.audioMode}`,
+        `/api/v2/hianime/episode/sources?animeEpisodeId=${encodeURIComponent(matchedEp.id)}&server=${encodeURIComponent(srvName)}&category=${params.audioMode}`,
+      ];
+      for (const streamPath of streamPaths) {
+        const json = await fetchExternalJson(baseUrl, streamPath, 4000);
+        const parsed = parseStreamResponsePayload(json);
+        if (parsed) {
+          return {
+            provider: 'hianime-api',
+            apiBase: baseUrl,
+            animeId: series.id,
+            animeTitle: series.title,
+            episodeId: matchedEp.id,
+            serverName: srvName,
+            audioMode: params.audioMode,
+            streamUrl: parsed.streamUrl,
+            referer: parsed.referer,
+            subtitles: parsed.subtitles,
+            intro: parsed.intro,
+            outro: parsed.outro,
+            hasSub,
+            hasDub,
+            latencyMs: Date.now() - startedAt,
+          };
+        }
+        if (isExternalApiCoolingDown()) break;
       }
-      if (isExternalApiCoolingDown()) return null;
-    }
-  }
+      throw new Error(`HiAnime external server ${srvName} unavailable`);
+    })
+  ).catch(() => null);
 
-  return null;
+  return winner;
 }
 
 export async function checkExternalHiAnimeAudioAvailability(params: {

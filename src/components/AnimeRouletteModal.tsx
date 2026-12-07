@@ -317,10 +317,14 @@ export function AnimeRouletteModal({
                     <Star className="w-3.5 h-3.5 text-[#f47521] fill-[#f47521]" />
                     {previewTitle.rating}
                   </span>
-                  <span aria-hidden="true" className="text-zinc-600">
-                    ·
-                  </span>
-                  <span>{previewTitle.year}</span>
+                  {previewTitle.year > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-zinc-600">
+                        ·
+                      </span>
+                      <span>{previewTitle.year}</span>
+                    </>
+                  )}
                   <span aria-hidden="true" className="text-zinc-600">
                     ·
                   </span>

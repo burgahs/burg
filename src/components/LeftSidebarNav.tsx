@@ -1,5 +1,7 @@
 import {
+  Bell,
   Calendar,
+  Compass,
   Film,
   Heart,
   Home,
@@ -16,13 +18,16 @@ interface LeftSidebarNavProps {
   activeCategory: ContentCategory;
   isDetailOpen: boolean;
   isSearchOpen: boolean;
+  isNotificationsOpen?: boolean;
   isDonationOpen: boolean;
   isTvMode: boolean;
   profile: ViewerProfile;
   myListCount: number;
+  unreadNotificationCount?: number;
   onSelectNav: (nav: NavTab) => void;
   onSelectCategory: (cat: ContentCategory) => void;
   onOpenSearch: () => void;
+  onOpenNotifications?: () => void;
   onOpenProfile: () => void;
   onOpenDonation: () => void;
   onGoHome?: () => void;
@@ -33,13 +38,16 @@ export function LeftSidebarNav({
   activeCategory,
   isDetailOpen,
   isSearchOpen,
+  isNotificationsOpen = false,
   isDonationOpen,
   isTvMode,
   profile,
   myListCount,
+  unreadNotificationCount = 0,
   onSelectNav,
   onSelectCategory,
   onOpenSearch,
+  onOpenNotifications,
   onOpenProfile,
   onOpenDonation,
   onGoHome,
@@ -57,6 +65,7 @@ export function LeftSidebarNav({
     !isDetailOpen && !isSearchOpen && activeNav === 'home' && activeCategory === 'Movie';
   const isScheduleActive = !isDetailOpen && !isSearchOpen && activeNav === 'schedule';
   const isMyListActive = !isDetailOpen && !isSearchOpen && activeNav === 'mylist';
+  const isBrowseActive = !isDetailOpen && !isSearchOpen && activeNav === 'browse';
   const isSettingsActive = !isDetailOpen && !isSearchOpen && activeNav === 'settings';
 
   const navBtnClass = (active: boolean) =>
@@ -106,7 +115,7 @@ export function LeftSidebarNav({
           className="space-y-4 overflow-y-auto no-scrollbar pr-0.5"
         >
           <div className="space-y-1">
-            <p className="px-3 pb-0.5 text-[11px] font-medium text-zinc-500">Browse</p>
+            <p className="px-3 pb-0.5 text-[11px] font-medium text-zinc-500">Discover</p>
             <button
               type="button"
               onClick={() => onSelectNav('home')}
@@ -119,7 +128,7 @@ export function LeftSidebarNav({
                     isHomeActive ? 'text-[var(--burg-accent,#f47521)]' : 'text-zinc-400'
                   }`}
                 />
-                <span className="truncate">Browse</span>
+                <span className="truncate">Home</span>
               </span>
             </button>
 
@@ -215,6 +224,22 @@ export function LeftSidebarNav({
 
             <button
               type="button"
+              onClick={() => onSelectNav('browse')}
+              aria-current={isBrowseActive ? 'page' : undefined}
+              className={navBtnClass(isBrowseActive)}
+            >
+              <span className="inline-flex items-center gap-3 min-w-0">
+                <Compass
+                  className={`w-[18px] h-[18px] shrink-0 ${
+                    isBrowseActive ? 'text-[var(--burg-accent,#f47521)]' : 'text-zinc-400'
+                  }`}
+                />
+                <span className="truncate">Browse</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => onSelectNav('schedule')}
               aria-current={isScheduleActive ? 'page' : undefined}
               className={navBtnClass(isScheduleActive)}
@@ -232,6 +257,36 @@ export function LeftSidebarNav({
 
           <div className="space-y-1 pt-2 border-t border-white/[0.06]">
             <p className="px-3 pb-0.5 text-[11px] font-medium text-zinc-500">App</p>
+            {onOpenNotifications && (
+              <button
+                type="button"
+                onClick={onOpenNotifications}
+                className={navBtnClass(isNotificationsOpen)}
+              >
+                <span className="inline-flex items-center gap-3 min-w-0">
+                  <Bell
+                    className={`w-[18px] h-[18px] shrink-0 ${
+                      isNotificationsOpen
+                        ? 'text-[var(--burg-accent,#f47521)]'
+                        : 'text-zinc-400'
+                    }`}
+                  />
+                  <span className="truncate">Notifications</span>
+                </span>
+                {unreadNotificationCount > 0 && (
+                  <span
+                    style={{
+                      backgroundColor: 'var(--burg-accent, #f47521)',
+                      color: 'var(--burg-accent-fg, #000000)',
+                    }}
+                    className="min-w-[20px] h-[20px] px-1.5 rounded-full text-[10px] font-extrabold inline-flex items-center justify-center tabular-nums shrink-0"
+                  >
+                    {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onSelectNav('settings')}

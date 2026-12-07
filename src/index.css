@@ -49,15 +49,46 @@
 
   button,
   a,
+  label,
   [role="button"],
   [role="tab"],
+  [role="switch"],
+  input,
+  select,
+  textarea,
   summary,
   nav,
   aside,
   header {
     touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="tab"],
+  [role="switch"],
+  summary,
+  nav,
+  aside,
+  header {
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  #newRow,
+  #recentRow,
+  #trendRow,
+  #anilistRow,
+  #topRow,
+  #actionRow,
+  #continueRow,
+  #liveNewRow,
+  #genreBar {
+    touch-action: pan-x pan-y;
+    overscroll-behavior-x: contain;
+    will-change: scroll-position;
   }
 
   #newRow img,
@@ -67,8 +98,7 @@
   #topRow img,
   #actionRow img,
   #continueRow img,
-  #liveNewRow img,
-  #genreBar {
+  #liveNewRow img {
     touch-action: pan-x pan-y;
   }
 
@@ -82,25 +112,19 @@
 }
 
 .shelf-optimize {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 270px;
-  contain: layout style paint;
+  contain: layout style;
 }
 
 .grid-optimize > * {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 250px;
-  contain: layout style paint;
+  contain: layout style;
 }
 
 .card-optimize {
-  contain: layout style paint;
+  contain: layout style;
 }
 
 .episode-row-optimize {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
-  contain: layout style paint;
+  contain: layout style;
 }
 
 .no-scrollbar {
@@ -114,36 +138,45 @@
 }
 
 /* =========================================================
-   NATIVE APP TACTILE FEEL (Zero-delay press & spring curve)
+   HIGH-FPS TACTILE TOUCH FEEL (Instant zero-delay press)
    ========================================================= */
 .app-press {
-  transition: transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease, opacity 120ms ease;
+  transition: transform 65ms cubic-bezier(0.2, 0.9, 0.25, 1), opacity 80ms ease;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
 
 .app-press:active {
-  transform: scale(0.955);
+  transform: scale(0.96);
 }
 
 .app-card-press {
-  transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 140ms ease;
+  transition: transform 70ms cubic-bezier(0.2, 0.9, 0.25, 1);
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
 
 .app-card-press:active {
-  transform: scale(0.97);
+  transform: scale(0.975);
 }
 
 .app-row-press {
-  transition: transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease;
+  transition: transform 65ms cubic-bezier(0.2, 0.9, 0.25, 1);
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
 
 .app-row-press:active {
   transform: scale(0.985);
+}
+
+/* Prevent sticky hover zoom/re-layering lag on touch devices */
+@media (hover: none) and (pointer: coarse) {
+  .group:hover img,
+  .group:hover [class*="group-hover:scale-"],
+  .group:hover [class*="group-hover:-translate-y"] {
+    transform: none !important;
+  }
 }
 
 /* =========================================================

@@ -91,7 +91,14 @@ async function searchJikanDirect(
       .filter((item) => {
         const malId = Number(item.mal_id);
         const ratingStr = String(item.rating || '');
-        return malId > 0 && !ratingStr.startsWith('Rx');
+        const rawType = String(item.type || 'TV').toUpperCase();
+        return (
+          malId > 0 &&
+          !ratingStr.startsWith('Rx') &&
+          rawType !== 'MUSIC' &&
+          rawType !== 'PV' &&
+          rawType !== 'CM'
+        );
       })
       .map((item) => {
         const malId = Number(item.mal_id);
@@ -107,12 +114,7 @@ async function searchJikanDirect(
           images.jpg?.image_url ||
           '';
         const rawType = String(item.type || 'TV').toLowerCase();
-        const category =
-          rawType === 'movie'
-            ? 'Movie'
-            : rawType === 'ova' || rawType === 'ona' || rawType === 'special'
-              ? 'Tv Show'
-              : 'Series';
+        const category = rawType === 'movie' ? 'Movie' : 'Series';
         const mainTitle = String(
           item.title_english || item.title || 'Untitled Anime'
         ).trim();
@@ -129,6 +131,7 @@ async function searchJikanDirect(
           : [];
         const airedProp = (item.aired as { prop?: { from?: { year?: number } } } | undefined)
           ?.prop?.from?.year;
+        const parsedYear = Number(item.year) || Number(airedProp) || 0;
 
         return {
           id,
@@ -144,7 +147,7 @@ async function searchJikanDirect(
           category,
           countryOfOrigin: 'JP',
           rating: Number(item.score) > 0 ? Number(item.score).toFixed(1) : 'N/A',
-          year: Number(item.year) || Number(airedProp) || new Date().getFullYear(),
+          year: parsedYear > 1900 ? parsedYear : 0,
           seasonsCount: 1,
           episodesCount: category === 'Movie' ? 1 : epNum,
           hasUnknownEpisodeCount: category !== 'Movie' && epNum === 0,
@@ -234,20 +237,22 @@ async function searchKitsuDirect(
       .filter((item) => {
         const attr = item?.attributes;
         if (!item?.id || !attr) return false;
-        return !attr.nsfw && attr.ageRating !== 'R18';
+        const subtype = String(attr.subtype || 'TV').toLowerCase();
+        return !attr.nsfw && attr.ageRating !== 'R18' && subtype !== 'music';
       })
       .map((item) => {
         const attr = item.attributes!;
         const id = `kitsu-${item.id}`;
         const mainTitle =
           attr.titles?.en || attr.canonicalTitle || attr.titles?.en_jp || 'Untitled Anime';
+        const altTitle =
+          attr.titles?.en_jp && attr.titles.en_jp !== mainTitle
+            ? attr.titles.en_jp
+            : attr.canonicalTitle && attr.canonicalTitle !== mainTitle
+              ? attr.canonicalTitle
+              : undefined;
         const subtype = String(attr.subtype || 'TV').toLowerCase();
-        const category =
-          subtype === 'movie'
-            ? 'Movie'
-            : subtype === 'ova' || subtype === 'ona' || subtype === 'special'
-              ? 'Tv Show'
-              : 'Series';
+        const category = subtype === 'movie' ? 'Movie' : 'Series';
         const poster =
           attr.posterImage?.large ||
           attr.posterImage?.original ||
@@ -258,6 +263,7 @@ async function searchKitsuDirect(
         const durNum = Number(attr.episodeLength) || (category === 'Movie' ? 100 : 24);
         const synopsis = String(attr.synopsis || '').trim() || 'Discovered via Kitsu.';
         const yearMatch = String(attr.startDate || '').match(/^(\d{4})/);
+        const parsedYear = yearMatch ? Number(yearMatch[1]) : 0;
         const scoreNum = Number(attr.averageRating);
         const relCats = item.relationships?.categories?.data || [];
         const resolvedGenres = relCats
@@ -268,7 +274,7 @@ async function searchKitsuDirect(
         return {
           id,
           title: mainTitle,
-          englishTitle: attr.titles?.en_jp || attr.canonicalTitle,
+          englishTitle: altTitle,
           synonyms: Array.isArray(attr.abbreviatedTitles)
             ? attr.abbreviatedTitles
             : undefined,
@@ -278,7 +284,7 @@ async function searchKitsuDirect(
             Number.isFinite(scoreNum) && scoreNum > 0
               ? (scoreNum / 10).toFixed(1)
               : 'N/A',
-          year: yearMatch ? Number(yearMatch[1]) : new Date().getFullYear(),
+          year: parsedYear > 1900 ? parsedYear : 0,
           seasonsCount: 1,
           episodesCount: category === 'Movie' ? 1 : epNum,
           hasUnknownEpisodeCount: category !== 'Movie' && epNum === 0,
@@ -305,49 +311,150 @@ async function searchKitsuDirect(
   }
 }
 
-function mergeMultiSourceResults(
-  lists: MediaTitle[][],
-  genre: string
+function isGenericSynopsis(text?: string): boolean {
+  if (!text) return true;
+  const trimmed = text.trim();
+  return (
+    trimmed.length < 25 ||
+    /^Discovered via /i.test(trimmed) ||
+    /^Streaming on BURG/i.test(trimmed) ||
+    /^Available to stream on BURG/i.test(trimmed) ||
+    /^No synopsis available/i.test(trimmed)
+  );
+}
+
+function enrichMediaTitle(target: MediaTitle, incoming: MediaTitle): void {
+  if (!target.malId && incoming.malId && incoming.malId > 0) target.malId = incoming.malId;
+  if (!target.englishTitle && incoming.englishTitle && incoming.englishTitle !== target.title) {
+    target.englishTitle = incoming.englishTitle;
+  }
+  if (!target.poster && incoming.poster) {
+    target.poster = incoming.poster;
+    target.coverExtraLarge = incoming.coverExtraLarge || incoming.poster;
+    target.backdrop = target.backdrop || incoming.backdrop || incoming.poster;
+  } else if (!target.coverExtraLarge && incoming.coverExtraLarge) {
+    target.coverExtraLarge = incoming.coverExtraLarge;
+  }
+  if (!target.backdrop && incoming.backdrop) {
+    target.backdrop = incoming.backdrop;
+  }
+  if ((!target.rating || target.rating === 'N/A') && incoming.rating && incoming.rating !== 'N/A') {
+    target.rating = incoming.rating;
+  }
+  if ((!target.year || target.year < 1900) && incoming.year > 1900) {
+    target.year = incoming.year;
+  }
+  if ((target.episodesCount === 0 || target.hasUnknownEpisodeCount) && incoming.episodesCount > 0) {
+    target.episodesCount = incoming.episodesCount;
+    target.hasUnknownEpisodeCount = false;
+    if (incoming.episodes.length > target.episodes.length) {
+      target.episodes = incoming.episodes;
+    }
+  }
+  if (isGenericSynopsis(target.synopsis) && !isGenericSynopsis(incoming.synopsis)) {
+    target.synopsis = incoming.synopsis;
+  }
+  if ((incoming.popularity ?? 0) > (target.popularity ?? 0)) {
+    target.popularity = incoming.popularity;
+  }
+  const combinedGenres = Array.from(
+    new Set([...target.genres, ...incoming.genres].filter((g) => g && g !== 'Anime'))
+  );
+  if (combinedGenres.length > 0) {
+    target.genres = combinedGenres.slice(0, 6);
+  }
+  if (incoming.synonyms?.length) {
+    target.synonyms = Array.from(new Set([...(target.synonyms || []), ...incoming.synonyms]));
+  }
+}
+
+export function deduplicateMediaTitles(
+  items: MediaTitle[],
+  requirePoster = false
 ): MediaTitle[] {
   const merged: MediaTitle[] = [];
   const seenById = new Map<string, MediaTitle>();
   const seenByMalId = new Map<number, MediaTitle>();
-  const seenByTitleYear = new Map<string, MediaTitle>();
+  const seenByTitleYearCat = new Map<string, MediaTitle>();
+  const seenByTitleCat = new Map<string, MediaTitle>();
 
-  for (const list of lists) {
-    for (const rawItem of list) {
-      const tKey = normalizeTitleKey(rawItem.title);
-      const tYearKey = tKey ? `${tKey}::${rawItem.year || ''}` : '';
-      const dup =
-        seenById.get(rawItem.id) ||
-        (rawItem.malId && rawItem.malId > 0 ? seenByMalId.get(rawItem.malId) : undefined) ||
-        (tYearKey ? seenByTitleYear.get(tYearKey) : undefined);
+  for (const rawItem of items) {
+    if (!rawItem || !rawItem.id) continue;
+    if (requirePoster && !rawItem.poster) continue;
 
-      if (dup) {
-        if (!dup.malId && rawItem.malId) dup.malId = rawItem.malId;
-        if (!dup.englishTitle && rawItem.englishTitle) dup.englishTitle = rawItem.englishTitle;
-        if ((!dup.rating || dup.rating === 'N/A') && rawItem.rating && rawItem.rating !== 'N/A') {
-          dup.rating = rawItem.rating;
+    const normalizedId = /^\d+$/.test(rawItem.id) ? `anilist-${rawItem.id}` : rawItem.id;
+    const tKey = normalizeTitleKey(rawItem.title);
+    const eKey = normalizeTitleKey(rawItem.englishTitle);
+    const y = rawItem.year && rawItem.year > 1900 ? rawItem.year : 0;
+    const cat = rawItem.category || 'Series';
+    const titleKeys = [tKey, eKey].filter(Boolean);
+
+    let dup: MediaTitle | undefined =
+      seenById.get(normalizedId) ||
+      seenById.get(rawItem.id) ||
+      (rawItem.malId && rawItem.malId > 0 ? seenByMalId.get(rawItem.malId) : undefined);
+
+    if (!dup && y > 0) {
+      for (const tk of titleKeys) {
+        for (const candidateYear of [y, y - 1, y + 1]) {
+          const hit = seenByTitleYearCat.get(`${tk}::${candidateYear}::${cat}`);
+          if (hit && (candidateYear === y || tk.length >= 6)) {
+            dup = hit;
+            break;
+          }
         }
-        const combinedGenres = Array.from(
-          new Set([...dup.genres, ...rawItem.genres].filter((g) => g && g !== 'Anime'))
-        );
-        if (combinedGenres.length > 0) {
-          dup.genres = combinedGenres.slice(0, 6);
-        }
-        if (rawItem.synonyms?.length) {
-          dup.synonyms = Array.from(new Set([...(dup.synonyms || []), ...rawItem.synonyms]));
-        }
-        continue;
+        if (dup) break;
       }
-
-      const item = { ...rawItem };
-      seenById.set(item.id, item);
-      if (item.malId && item.malId > 0) seenByMalId.set(item.malId, item);
-      if (tYearKey) seenByTitleYear.set(tYearKey, item);
-      merged.push(item);
     }
+
+    if (!dup && y === 0) {
+      for (const tk of titleKeys) {
+        const hit = seenByTitleCat.get(`${tk}::${cat}`);
+        if (hit) {
+          dup = hit;
+          break;
+        }
+      }
+    }
+
+    if (!dup && y > 0) {
+      for (const tk of titleKeys) {
+        const hit = seenByTitleCat.get(`${tk}::${cat}`);
+        if (hit && (!hit.year || hit.year < 1900)) {
+          dup = hit;
+          break;
+        }
+      }
+    }
+
+    if (dup) {
+      enrichMediaTitle(dup, rawItem);
+      if (dup.malId && dup.malId > 0) seenByMalId.set(dup.malId, dup);
+      continue;
+    }
+
+    const item: MediaTitle = {
+      ...rawItem,
+      id: normalizedId,
+    };
+    seenById.set(normalizedId, item);
+    if (rawItem.id !== normalizedId) seenById.set(rawItem.id, item);
+    if (item.malId && item.malId > 0) seenByMalId.set(item.malId, item);
+    for (const tk of titleKeys) {
+      if (y > 0) seenByTitleYearCat.set(`${tk}::${y}::${cat}`, item);
+      if (!seenByTitleCat.has(`${tk}::${cat}`)) seenByTitleCat.set(`${tk}::${cat}`, item);
+    }
+    merged.push(item);
   }
+
+  return merged;
+}
+
+function mergeMultiSourceResults(
+  lists: MediaTitle[][],
+  genre: string
+): MediaTitle[] {
+  const merged = deduplicateMediaTitles(lists.flat(), false);
 
   if (genre && genre !== 'All') {
     return merged.filter((item) => matchesGenreWithAliases(item.genres, genre));
@@ -363,12 +470,13 @@ function mergeMultiSourceResults(
 export async function searchAllAnimeApis(
   query: string,
   signal?: AbortSignal,
-  genre = 'All',
+  genre = '',
   onSupplement?: (updated: MultiApiSearchResponse) => void
 ): Promise<MultiApiSearchResponse> {
   const trimmed = query.trim();
-  const normalizedGenre = (genre || 'All').trim();
-  if (!trimmed && normalizedGenre === 'All') {
+  const normalizedGenre = (genre || '').trim();
+  const hasGenreFilter = Boolean(normalizedGenre) && normalizedGenre !== 'All';
+  if (!trimmed && !hasGenreFilter) {
     return { results: [], sourcesUsed: [] };
   }
 
@@ -547,7 +655,7 @@ export async function searchAllAnimeApis(
   const [aniRes, jikanRes, kitsuRes] = await Promise.allSettled([
     searchAniList(trimmed, signal, normalizedGenre),
     trimmed ? searchJikanDirect(trimmed, signal) : Promise.resolve([]),
-    trimmed || normalizedGenre !== 'All'
+    trimmed || hasGenreFilter
       ? searchKitsuDirect(trimmed, signal, normalizedGenre)
       : Promise.resolve([]),
   ]);

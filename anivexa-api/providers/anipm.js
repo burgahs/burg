@@ -113,23 +113,23 @@ async function resolveSeries(anilistId, ctx = {}) {
       }
     }
   }
-  for (const candidate of candidates.values()) {
-    for (const episode of [1]) {
-      try {
-        const data = await bootstrap(candidate, episode, "sub");
-        const core = verifyBootstrap(data, media);
-        const episodes = Array.isArray(core.episodes) ? core.episodes : [];
-        const series = {
-          ...candidate,
-          title: core.title || candidate.title,
-          episodes,
-          packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
-        };
-        if (!episodes.length) continue;
-        set(key, series, SHOW_IDENTITY_TTL);
-        return series;
-      } catch {}
-    }
+  const verifiedSeries = await Promise.any(
+    Array.from(candidates.values()).slice(0, 3).map(async (candidate) => {
+      const data = await bootstrap(candidate, 1, "sub");
+      const core = verifyBootstrap(data, media);
+      const episodes = Array.isArray(core.episodes) ? core.episodes : [];
+      if (!episodes.length) throw new Error("No episodes");
+      return {
+        ...candidate,
+        title: core.title || candidate.title,
+        episodes,
+        packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
+      };
+    })
+  ).catch(() => null);
+  if (verifiedSeries) {
+    set(key, verifiedSeries, SHOW_IDENTITY_TTL);
+    return verifiedSeries;
   }
   throw new Error(`Ani.pm could not confidently map AniList ${anilistId}`);
 }
@@ -241,11 +241,10 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
   if (!selection) throw new Error("Ani.pm bootstrap is missing Settlar selection data");
   const currentSeries = { ...series, selection };
   const channels = [audio, ...(packageInfo?.[`${audio}hard`] === true ? [`${audio}hard`] : [])];
-  const streams = [];
-  for (const channel of channels) {
-    try {
+  const channelResults = await Promise.allSettled(
+    channels.map(async (channel) => {
       const resolved = await getChannelUrl(currentSeries, epNum, audio, channel);
-      streams.push({
+      return {
         url: resolved.url,
         type: "hls",
         server: "Ani.pm",
@@ -255,12 +254,21 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
         audioLang: resolved.audioLang,
         subtitles: resolved.subtitles,
         priority: channel.endsWith("hard") ? 4 : 5,
-        isActive: streams.length === 0,
-      });
-    } catch (error) {
-      if (channel === audio) throw error;
+        isActive: channel === audio,
+      };
+    })
+  );
+  const streams = [];
+  let primaryError = null;
+  for (let i = 0; i < channelResults.length; i += 1) {
+    const res = channelResults[i];
+    if (res.status === "fulfilled") {
+      streams.push({ ...res.value, isActive: streams.length === 0 });
+    } else if (channels[i] === audio) {
+      primaryError = res.reason;
     }
   }
+  if (!streams.length && primaryError) throw primaryError;
   return json({
     anilistId: Number(anilistId),
     episode: Number(epNum),

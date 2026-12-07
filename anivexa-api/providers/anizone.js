@@ -66,6 +66,7 @@ function cookieHeader(jar) {
 async function request(url, options = {}) {
   const response = await fetch(url, {
     ...options,
+    signal: options.signal ?? AbortSignal.timeout(4000),
     headers: {
       "User-Agent": UA,
       "Accept-Language": "en-US,en;q=0.9",
@@ -119,7 +120,7 @@ function expectedFormat(value) {
 }
 
 function searchQueries(titles) {
-  return buildTitleSearchQueries(titles, 18);
+  return buildTitleSearchQueries(titles, 10);
 }
 
 function parseSearchItems(html) {

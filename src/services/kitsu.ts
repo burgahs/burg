@@ -1,5 +1,10 @@
 import { preloadAniListImage } from '@/src/components/MediaImage';
-import { getCurrentWeekWindow, syncAniListWeeklySchedule } from '@/src/services/anilist';
+import {
+  buildAniListWeeklyScheduleResult,
+  fetchAniListWatchingMediaIds,
+  getCurrentWeekWindow,
+  syncAniListWeeklySchedule,
+} from '@/src/services/anilist';
 import type {
   AniListViewerAccount,
   MalSyncedEntry,
@@ -456,6 +461,7 @@ interface JikanScheduleItem {
   score?: number | null;
   members?: number | null;
   year?: number | null;
+  aired?: { from?: string | null } | null;
   type?: string | null;
   genres?: Array<{ name?: string }>;
   images?: {
@@ -548,17 +554,217 @@ function normalizeScheduleKey(title?: string | null): string {
     .trim();
 }
 
+type KitsuPageShape = {
+  data?: KitsuScheduleAnimeRecord[];
+  included?: KitsuMappingIncluded[];
+};
+
+function parseKitsuSchedulePages(
+  pagePayloads: KitsuPageShape[],
+  startSec: number,
+  endSec: number
+): WeeklyScheduleItem[] {
+  const out: WeeklyScheduleItem[] = [];
+  const seen = new Set<string>();
+
+  for (const pageData of pagePayloads) {
+    const records = Array.isArray(pageData.data) ? pageData.data : [];
+    const includedMap = new Map<string, KitsuMappingIncluded>();
+    for (const inc of Array.isArray(pageData.included) ? pageData.included : []) {
+      includedMap.set(`${inc.type}:${inc.id}`, inc);
+    }
+
+    for (const rec of records) {
+      const attrs = rec.attributes;
+      if (!attrs) continue;
+      const title =
+        attrs.titles?.en ||
+        attrs.titles?.en_us ||
+        attrs.canonicalTitle ||
+        attrs.titles?.en_jp ||
+        '';
+      if (!title || seen.has(rec.id)) continue;
+      seen.add(rec.id);
+
+      let anilistId: string | undefined;
+      let malId: number | undefined;
+      for (const ref of rec.relationships?.mappings?.data || []) {
+        const mapped = includedMap.get(`${ref.type}:${ref.id}`);
+        const site = mapped?.attributes?.externalSite;
+        const extId = mapped?.attributes?.externalId;
+        if (!site || !extId) continue;
+        if (site === 'anilist/anime' && /^\d+$/.test(extId)) {
+          anilistId = extId;
+        } else if (site === 'myanimelist/anime' && /^\d+$/.test(extId)) {
+          malId = Number(extId);
+        }
+      }
+
+      let airingAtSec: number | null = null;
+      if (attrs.nextRelease) {
+        const parsedMs = Date.parse(attrs.nextRelease);
+        if (Number.isFinite(parsedMs)) {
+          let sec = Math.floor(parsedMs / 1000);
+          while (sec > endSec) sec -= 7 * 86400;
+          while (sec < startSec) sec += 7 * 86400;
+          airingAtSec = sec;
+        }
+      } else if (attrs.startDate) {
+        const startDate = new Date(`${attrs.startDate}T14:00:00Z`);
+        if (!Number.isNaN(startDate.getTime())) {
+          const targetDay = startDate.getDay();
+          const mondayLocal = new Date(startSec * 1000);
+          const mondayOffset = targetDay === 0 ? 6 : targetDay - 1;
+          const projected = new Date(
+            mondayLocal.getFullYear(),
+            mondayLocal.getMonth(),
+            mondayLocal.getDate() + mondayOffset,
+            19,
+            0,
+            0
+          );
+          airingAtSec = Math.floor(projected.getTime() / 1000);
+        }
+      }
+
+      if (!airingAtSec) continue;
+
+      const weeksSinceStart = attrs.startDate
+        ? Math.max(
+            1,
+            Math.floor((airingAtSec * 1000 - Date.parse(attrs.startDate)) / (7 * 86400 * 1000)) + 1
+          )
+        : 1;
+      const cappedEp =
+        attrs.episodeCount && attrs.episodeCount > 0
+          ? Math.min(attrs.episodeCount, weeksSinceStart)
+          : Math.min(1200, weeksSinceStart);
+
+      const poster =
+        attrs.posterImage?.large ||
+        attrs.posterImage?.original ||
+        attrs.posterImage?.medium ||
+        attrs.posterImage?.small ||
+        '';
+      const backdrop =
+        attrs.coverImage?.original || attrs.coverImage?.large || poster;
+      const ratingNum = attrs.averageRating ? Number(attrs.averageRating) / 10 : 0;
+      const ratingStr = Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum.toFixed(1) : 'N/A';
+      const resolvedId = anilistId ? `anilist-${anilistId}` : `kitsu-${rec.id}`;
+      const durationMin = attrs.episodeLength && attrs.episodeLength > 0 ? attrs.episodeLength : 24;
+      const subtype = String(attrs.subtype || '').toUpperCase();
+      if (subtype === 'MUSIC') continue;
+      const category = subtype === 'MOVIE' ? ('Movie' as const) : ('Series' as const);
+      const parsedYear = attrs.startDate ? Number.parseInt(attrs.startDate.slice(0, 4), 10) : 0;
+
+      const media: MediaTitle = {
+        id: resolvedId,
+        ...(malId ? { malId } : {}),
+        title,
+        ...(attrs.canonicalTitle && attrs.canonicalTitle !== title
+          ? { englishTitle: attrs.canonicalTitle }
+          : {}),
+        category,
+        rating: ratingStr,
+        year: Number.isFinite(parsedYear) && parsedYear > 1900 ? parsedYear : 0,
+        seasonsCount: 1,
+        episodesCount: category === 'Movie' ? 1 : Math.max(cappedEp, attrs.episodeCount || cappedEp),
+        genres: ['Anime'],
+        synopsis: attrs.synopsis || 'Currently airing seasonal anime tracked via Kitsu.',
+        poster,
+        backdrop,
+        popularity: attrs.userCount || 0,
+        section: 'trending',
+        episodes: buildScheduleEpisodes(resolvedId, Math.max(1, cappedEp), poster, attrs.synopsis || '', durationMin),
+        isLiveAniList: Boolean(anilistId),
+      };
+
+      out.push({
+        scheduleId: Number(rec.id) || Math.abs(airingAtSec),
+        episodeNumber: Math.max(1, cappedEp),
+        airingAt: airingAtSec,
+        media,
+        isSyncedWatching: false,
+      });
+    }
+  }
+
+  return out;
+}
+
+function parseJikanScheduleRows(rows: JikanScheduleItem[]): WeeklyScheduleItem[] {
+  const out: WeeklyScheduleItem[] = [];
+
+  for (const item of rows) {
+    if (!item?.mal_id) continue;
+    const typeUpper = String(item.type || '').toUpperCase();
+    if (typeUpper === 'MUSIC' || typeUpper === 'PV' || typeUpper === 'CM') continue;
+
+    const airingAtSec = computeCurrentWeekJstTimestamp(
+      item.broadcast?.day,
+      item.broadcast?.time
+    );
+    if (!airingAtSec) continue;
+
+    const title = String(item.title_english || item.title || '').trim();
+    if (!title) continue;
+
+    const poster =
+      item.images?.jpg?.large_image_url || item.images?.jpg?.image_url || '';
+    const resolvedId = `mal-${item.mal_id}`;
+    const totalEps = item.episodes && item.episodes > 0 ? item.episodes : 0;
+    const airedFromMs = item.aired?.from ? Date.parse(item.aired.from) : NaN;
+    const weeksSinceStart = Number.isFinite(airedFromMs)
+      ? Math.max(1, Math.floor((airingAtSec * 1000 - airedFromMs) / (7 * 86400 * 1000)) + 1)
+      : 1;
+    const nextEp =
+      totalEps > 0 ? Math.min(totalEps, weeksSinceStart) : Math.min(1200, weeksSinceStart);
+    const epCount = totalEps > 0 ? totalEps : nextEp;
+    const rating =
+      typeof item.score === 'number' && item.score > 0 ? item.score.toFixed(1) : 'N/A';
+    const genres = Array.isArray(item.genres)
+      ? item.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
+      : [];
+    const category = typeUpper === 'MOVIE' ? ('Movie' as const) : ('Series' as const);
+    const parsedYear =
+      Number(item.year) ||
+      (Number.isFinite(airedFromMs) ? new Date(airedFromMs).getUTCFullYear() : 0);
+
+    const media: MediaTitle = {
+      id: resolvedId,
+      malId: item.mal_id,
+      title,
+      ...(item.title && item.title !== title ? { englishTitle: item.title } : {}),
+      category,
+      rating,
+      year: parsedYear > 1900 ? parsedYear : 0,
+      seasonsCount: 1,
+      episodesCount: category === 'Movie' ? 1 : epCount,
+      genres: genres.length > 0 ? genres : ['Anime'],
+      synopsis: item.synopsis || 'Weekly airing anime tracked via Jikan.',
+      poster,
+      backdrop: poster,
+      popularity: item.members || 0,
+      section: 'trending',
+      episodes: buildScheduleEpisodes(resolvedId, Math.max(1, epCount), poster, item.synopsis || '', 24),
+    };
+
+    out.push({
+      scheduleId: item.mal_id,
+      episodeNumber: nextEp,
+      airingAt: airingAtSec,
+      media,
+      isSyncedWatching: false,
+    });
+  }
+
+  return out;
+}
+
 async function fetchKitsuCurrentAiringSchedule(
   signal?: AbortSignal
 ): Promise<WeeklyScheduleItem[]> {
   const { startSec, endSec } = getCurrentWeekWindow();
-  const out: WeeklyScheduleItem[] = [];
-  const seen = new Set<string>();
-
-  type KitsuPageShape = {
-    data?: KitsuScheduleAnimeRecord[];
-    included?: KitsuMappingIncluded[];
-  };
   let pagePayloads: KitsuPageShape[] = [];
 
   try {
@@ -606,132 +812,7 @@ async function fetchKitsuCurrentAiringSchedule(
     }
   }
 
-  for (const pageData of pagePayloads) {
-    const records = Array.isArray(pageData.data) ? pageData.data : [];
-    const includedMap = new Map<string, KitsuMappingIncluded>();
-    for (const inc of Array.isArray(pageData.included) ? pageData.included : []) {
-      includedMap.set(`${inc.type}:${inc.id}`, inc);
-    }
-
-    for (const rec of records) {
-      const attrs = rec.attributes;
-      if (!attrs) continue;
-      const title =
-        attrs.titles?.en ||
-        attrs.titles?.en_us ||
-        attrs.canonicalTitle ||
-        attrs.titles?.en_jp ||
-        '';
-      if (!title || seen.has(rec.id)) continue;
-      seen.add(rec.id);
-
-      let anilistId: string | undefined;
-      let malId: number | undefined;
-      for (const ref of rec.relationships?.mappings?.data || []) {
-        const mapped = includedMap.get(`${ref.type}:${ref.id}`);
-        const site = mapped?.attributes?.externalSite;
-        const extId = mapped?.attributes?.externalId;
-        if (!site || !extId) continue;
-        if (site === 'anilist/anime' && /^\d+$/.test(extId)) {
-          anilistId = extId;
-        } else if (site === 'myanimelist/anime' && /^\d+$/.test(extId)) {
-          malId = Number(extId);
-        }
-      }
-
-      let airingAtSec: number | null = null;
-      if (attrs.nextRelease) {
-        const parsedMs = Date.parse(attrs.nextRelease);
-        if (Number.isFinite(parsedMs)) {
-          let sec = Math.floor(parsedMs / 1000);
-          while (sec > endSec) sec -= 7 * 86400;
-          while (sec < startSec) sec += 7 * 86400;
-          airingAtSec = sec;
-        }
-      } else if (attrs.startDate) {
-        const startDate = new Date(`${attrs.startDate}T14:00:00Z`);
-        if (!Number.isNaN(startDate.getTime())) {
-          const targetDay = startDate.getDay(); // 0-6
-          const mondayLocal = new Date(startSec * 1000);
-          const mondayOffset = targetDay === 0 ? 6 : targetDay - 1;
-          const projected = new Date(
-            mondayLocal.getFullYear(),
-            mondayLocal.getMonth(),
-            mondayLocal.getDate() + mondayOffset,
-            19,
-            0,
-            0
-          );
-          airingAtSec = Math.floor(projected.getTime() / 1000);
-        }
-      }
-
-      if (!airingAtSec) continue;
-
-      const weeksSinceStart = attrs.startDate
-        ? Math.max(
-            1,
-            Math.floor((airingAtSec * 1000 - Date.parse(attrs.startDate)) / (7 * 86400 * 1000)) + 1
-          )
-        : 1;
-      const cappedEp =
-        attrs.episodeCount && attrs.episodeCount > 0
-          ? Math.min(attrs.episodeCount, weeksSinceStart)
-          : Math.min(1200, weeksSinceStart);
-
-      const poster =
-        attrs.posterImage?.large ||
-        attrs.posterImage?.original ||
-        attrs.posterImage?.medium ||
-        attrs.posterImage?.small ||
-        '';
-      const backdrop =
-        attrs.coverImage?.original || attrs.coverImage?.large || poster;
-      const ratingNum = attrs.averageRating ? Number(attrs.averageRating) / 10 : 7.8;
-      const ratingStr = Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum.toFixed(1) : '7.8';
-      const resolvedId = anilistId || `kitsu-${rec.id}`;
-      const durationMin = attrs.episodeLength && attrs.episodeLength > 0 ? attrs.episodeLength : 24;
-      const subtype = String(attrs.subtype || '').toUpperCase();
-      const category =
-        subtype === 'MOVIE'
-          ? ('Movie' as const)
-          : subtype === 'OVA' || subtype === 'SPECIAL'
-            ? ('Tv Show' as const)
-            : ('Series' as const);
-
-      const media: MediaTitle = {
-        id: resolvedId,
-        ...(malId ? { malId } : {}),
-        title,
-        ...(attrs.canonicalTitle && attrs.canonicalTitle !== title
-          ? { englishTitle: attrs.canonicalTitle }
-          : {}),
-        category,
-        rating: ratingStr,
-        year: attrs.startDate ? Number.parseInt(attrs.startDate.slice(0, 4), 10) || new Date().getFullYear() : new Date().getFullYear(),
-        seasonsCount: 1,
-        episodesCount: Math.max(cappedEp, attrs.episodeCount || cappedEp),
-        genres: ['Anime'],
-        synopsis: attrs.synopsis || 'Currently airing seasonal anime tracked via Kitsu.',
-        poster,
-        backdrop,
-        popularity: attrs.userCount || 0,
-        section: 'trending',
-        episodes: buildScheduleEpisodes(resolvedId, Math.max(1, cappedEp), poster, attrs.synopsis || '', durationMin),
-        isLiveAniList: Boolean(anilistId),
-      };
-
-      out.push({
-        scheduleId: Number(rec.id) || Math.abs(airingAtSec),
-        episodeNumber: Math.max(1, cappedEp),
-        airingAt: airingAtSec,
-        media,
-        isSyncedWatching: false,
-      });
-    }
-  }
-
-  return out;
+  return parseKitsuSchedulePages(pagePayloads, startSec, endSec);
 }
 
 async function fetchJikanWeeklySchedule(
@@ -769,66 +850,8 @@ async function fetchJikanWeeklySchedule(
       const json = (await res.json()) as { data?: JikanScheduleItem[] };
       rows = Array.isArray(json.data) ? json.data : [];
     }
-    const out: WeeklyScheduleItem[] = [];
 
-    for (const item of rows) {
-      if (!item?.mal_id) continue;
-      const airingAtSec = computeCurrentWeekJstTimestamp(
-        item.broadcast?.day,
-        item.broadcast?.time
-      );
-      if (!airingAtSec) continue;
-
-      const title = String(item.title_english || item.title || '').trim();
-      if (!title) continue;
-
-      const poster =
-        item.images?.jpg?.large_image_url || item.images?.jpg?.image_url || '';
-      const resolvedId = `mal-${item.mal_id}`;
-      const epCount = item.episodes && item.episodes > 0 ? item.episodes : 1;
-      const nextEp = item.episodes && item.episodes > 0 ? Math.min(item.episodes, 1) : 1;
-      const rating =
-        typeof item.score === 'number' && item.score > 0 ? item.score.toFixed(1) : '7.5';
-      const genres = Array.isArray(item.genres)
-        ? item.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
-        : [];
-      const typeUpper = String(item.type || '').toUpperCase();
-      const category =
-        typeUpper === 'MOVIE'
-          ? ('Movie' as const)
-          : typeUpper === 'OVA' || typeUpper === 'SPECIAL'
-            ? ('Tv Show' as const)
-            : ('Series' as const);
-
-      const media: MediaTitle = {
-        id: resolvedId,
-        malId: item.mal_id,
-        title,
-        ...(item.title && item.title !== title ? { englishTitle: item.title } : {}),
-        category,
-        rating,
-        year: item.year || new Date().getFullYear(),
-        seasonsCount: 1,
-        episodesCount: epCount,
-        genres: genres.length > 0 ? genres : ['Anime'],
-        synopsis: item.synopsis || 'Weekly airing anime tracked via Jikan.',
-        poster,
-        backdrop: poster,
-        popularity: item.members || 0,
-        section: 'trending',
-        episodes: buildScheduleEpisodes(resolvedId, epCount, poster, item.synopsis || '', 24),
-      };
-
-      out.push({
-        scheduleId: item.mal_id,
-        episodeNumber: nextEp,
-        airingAt: airingAtSec,
-        media,
-        isSyncedWatching: false,
-      });
-    }
-
-    return out;
+    return parseJikanScheduleRows(rows);
   } catch {
     return [];
   } finally {
@@ -850,19 +873,80 @@ export async function syncKitsuJikanWeeklySchedule(params: {
   sources: string[];
 }> {
   const { aniListAccount = null, malEntries = [], localWatchingTitleIds = [], localWatchingTitles = [], signal } = params;
+  const { startSec, endSec } = getCurrentWeekWindow();
 
-  const [kitsuOutcome, jikanOutcome, anilistOutcome] = await Promise.allSettled([
-    fetchKitsuCurrentAiringSchedule(signal),
-    fetchJikanWeeklySchedule(signal),
-    syncAniListWeeklySchedule(aniListAccount, signal),
-  ]);
+  let kitsuItems: WeeklyScheduleItem[] = [];
+  let jikanItems: WeeklyScheduleItem[] = [];
+  let anilistResult: {
+    items: WeeklyScheduleItem[];
+    watchingMediaIds: number[];
+    syncedAt: number;
+  } = { items: [], watchingMediaIds: [], syncedAt: Date.now() };
 
-  const kitsuItems = kitsuOutcome.status === 'fulfilled' ? kitsuOutcome.value : [];
-  const jikanItems = jikanOutcome.status === 'fulfilled' ? jikanOutcome.value : [];
-  const anilistResult =
-    anilistOutcome.status === 'fulfilled'
-      ? anilistOutcome.value
-      : { items: [] as WeeklyScheduleItem[], watchingMediaIds: [] as number[], syncedAt: Date.now() };
+  // Fast single-round-trip unified server-cached schedule sync + optional user watching fetch
+  let usedUnifiedSync = false;
+  try {
+    const unifiedPromise = (async () => {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 5000);
+      const onAbort = () => c.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        const res = await fetch('/api/sync/schedule', {
+          headers: { Accept: 'application/json' },
+          signal: c.signal,
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.includes('json')) return null;
+        return (await res.json()) as {
+          anilistSchedules?: Parameters<typeof buildAniListWeeklyScheduleResult>[0];
+          kitsuPages?: KitsuPageShape[];
+          jikanRows?: JikanScheduleItem[];
+        };
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        return null;
+      } finally {
+        clearTimeout(t);
+        signal?.removeEventListener('abort', onAbort);
+      }
+    })();
+
+    const [unifiedJson, watchingRaw] = await Promise.all([
+      unifiedPromise,
+      fetchAniListWatchingMediaIds(aniListAccount, signal),
+    ]);
+
+    if (unifiedJson) {
+      const aniRaw = Array.isArray(unifiedJson.anilistSchedules) ? unifiedJson.anilistSchedules : [];
+      const kitsuPagesRaw = Array.isArray(unifiedJson.kitsuPages) ? unifiedJson.kitsuPages : [];
+      const jikanRowsRaw = Array.isArray(unifiedJson.jikanRows) ? unifiedJson.jikanRows : [];
+
+      if (aniRaw.length > 0 || kitsuPagesRaw.length > 0 || jikanRowsRaw.length > 0) {
+        usedUnifiedSync = true;
+        anilistResult = buildAniListWeeklyScheduleResult(aniRaw, watchingRaw, startSec, endSec);
+        kitsuItems = parseKitsuSchedulePages(kitsuPagesRaw, startSec, endSec);
+        jikanItems = parseJikanScheduleRows(jikanRowsRaw);
+      }
+    }
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+  }
+
+  if (!usedUnifiedSync) {
+    const [kitsuOutcome, jikanOutcome, anilistOutcome] = await Promise.allSettled([
+      fetchKitsuCurrentAiringSchedule(signal),
+      fetchJikanWeeklySchedule(signal),
+      syncAniListWeeklySchedule(aniListAccount, signal),
+    ]);
+
+    kitsuItems = kitsuOutcome.status === 'fulfilled' ? kitsuOutcome.value : [];
+    jikanItems = jikanOutcome.status === 'fulfilled' ? jikanOutcome.value : [];
+    anilistResult =
+      anilistOutcome.status === 'fulfilled'
+        ? anilistOutcome.value
+        : { items: [] as WeeklyScheduleItem[], watchingMediaIds: [] as number[], syncedAt: Date.now() };
+  }
 
   const sources: string[] = [];
   if (kitsuItems.length > 0) sources.push('Kitsu');
