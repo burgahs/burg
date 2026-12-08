@@ -1,11 +1,6 @@
 const sessions = new Map();
 const warmedHosts = new Map();
-const IS_SERVERLESS = Boolean(
-  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
-);
-let wreqUnavailable =
-  process.env.BURG_DISABLE_WREQ === '1' ||
-  (IS_SERVERLESS && process.env.BURG_FORCE_WREQ !== '1');
+let wreqUnavailable = process.env.BURG_DISABLE_WREQ === '1';
 
 function sessionKey(name, browser, os) {
   return `${name}:${browser}:${os}`;

@@ -81,18 +81,32 @@ function getMalClientConfig() {
 }
 
 function getAppBaseUrl(req: Request): string {
-  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
     .split(',')[0]
     .trim();
   const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || '')
     .split(',')[0]
     .trim();
   if (hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)) {
-    return `${protoHeader}://${hostHeader}`;
+    const scheme = /burgani\.vercel\.app$/i.test(hostHeader) || /\.vercel\.app$/i.test(hostHeader)
+      ? 'https'
+      : rawProto || 'https';
+    return `${scheme}://${hostHeader}`;
   }
   const envBase = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (envBase) return envBase;
-  return hostHeader ? `${protoHeader}://${hostHeader}` : `http://localhost:${PORT}`;
+  if (envBase) {
+    return /^http:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(envBase)
+      ? envBase.replace(/^http:\/\//i, 'https://')
+      : envBase;
+  }
+  const vercelProd = (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  if (vercelProd) {
+    return `https://${vercelProd}`;
+  }
+  return hostHeader ? `${rawProto}://${hostHeader}` : `http://localhost:${PORT}`;
 }
 
 export interface MalViewerProfile {
@@ -304,10 +318,68 @@ export async function createApp(): Promise<express.Express> {
 async function buildExpressApp(): Promise<express.Express> {
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req: Request, res: Response, next) => {
+  app.use((req: Request, res: Response, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer-when-downgrade');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+
+    const reqPath = req.path || req.originalUrl || '';
+    const isApiOrStreamRoute = /^\/(?:api|stream|watch|episodes|map|captcha)(?:\/|$)/.test(
+      reqPath
+    );
+    if (isApiOrStreamRoute) {
+      const originHeader = String(req.headers.origin || '').trim();
+      const isCredentialedAuthRoute = /^\/api\/(?:auth\/mal|mal\/login|sync\/mal|sync\/anilist)/.test(
+        reqPath
+      );
+
+      if (isCredentialedAuthRoute && originHeader) {
+        let trustedOrigin = false;
+        try {
+          const parsedOrigin = new URL(originHeader);
+          const oHost = parsedOrigin.hostname.toLowerCase();
+          const currentHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+            .split(':')[0]
+            .toLowerCase();
+          if (
+            oHost === currentHost ||
+            oHost === 'localhost' ||
+            oHost === '127.0.0.1' ||
+            oHost.endsWith('.vercel.app') ||
+            oHost.endsWith('.run.app') ||
+            parsedOrigin.protocol === 'capacitor:' ||
+            parsedOrigin.protocol === 'ionic:'
+          ) {
+            trustedOrigin = true;
+          }
+        } catch {
+          trustedOrigin = false;
+        }
+        if (trustedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', originHeader);
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Vary', 'Origin');
+        }
+      } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
+
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Range, Accept, Origin, X-Requested-With'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+      );
+
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+
     next();
   });
   app.use(express.json({ limit: '512kb' }));
@@ -3946,12 +4018,14 @@ async function buildExpressApp(): Promise<express.Express> {
             }
           }
 
-          // Primary + automatic failover across BURG native nodes
-          const hiFallbackQueue = ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'];
+          // Primary BURG Server 2 native source: anikoto first, then dedicated failover nodes
+          const hiPrimaryQueue = ['anikoto'];
+          const hiFallbackQueue = ['senshi', 'anizone', 'animenosub', 'animeonsen', 'reanime', 'anipm', 'kaa', 'animegg'];
           actualAudioMode = audioMode;
           dubConfirmedUnavailable = false;
           let builtInResult = /^\d+$/.test(targetId)
-            ? await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, hiFallbackQueue)
+            ? (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, hiPrimaryQueue, { primaryCount: 1 })) ||
+              (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, hiFallbackQueue, { primaryCount: 0 }))
             : null;
           if (!builtInResult && audioMode === 'dub') {
             const subExt = await resolveExternalHiAnimeStream({
@@ -4014,12 +4088,9 @@ async function buildExpressApp(): Promise<express.Express> {
           if (!builtInResult && audioMode === 'dub' && /^\d+$/.test(targetId)) {
             dubConfirmedUnavailable = true;
             actualAudioMode = 'sub';
-            builtInResult = await resolveAnivexaHlsStream(
-              targetId,
-              episodeNum,
-              'sub',
-              hiFallbackQueue
-            );
+            builtInResult =
+              (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', hiPrimaryQueue, { primaryCount: 1 })) ||
+              (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', hiFallbackQueue, { primaryCount: 0 }));
           }
 
           if (builtInResult) {
@@ -4235,26 +4306,21 @@ async function buildExpressApp(): Promise<express.Express> {
             }
           }
 
-          // Failover across verified BURG native providers (kaa / animegg / reanime / anikoto / anipm / anizone)
+          // Primary BURG Server 4 native sources: kaa & animegg first, then failover nodes only if both fail
           if (/^\d+$/.test(targetId)) {
-            const aeFallbackQueue = ['kaa', 'animegg', 'reanime', 'anikoto', 'anipm', 'anizone'];
+            const aePrimaryQueue = ['kaa', 'animegg'];
+            const aeFallbackQueue = ['anizone', 'senshi', 'aniwaves', 'reanime', 'anikoto', 'anipm'];
             let fallbackMode: 'sub' | 'dub' = audioMode;
             let dubFallbackUsed = false;
-            let anivexaAe = await resolveAnivexaHlsStream(
-              targetId,
-              episodeNum,
-              audioMode,
-              aeFallbackQueue
-            );
+            let anivexaAe =
+              (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, aePrimaryQueue, { primaryCount: 2 })) ||
+              (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, aeFallbackQueue, { primaryCount: 0 }));
             if (!anivexaAe && audioMode === 'dub') {
               dubFallbackUsed = true;
               fallbackMode = 'sub';
-              anivexaAe = await resolveAnivexaHlsStream(
-                targetId,
-                episodeNum,
-                'sub',
-                aeFallbackQueue
-              );
+              anivexaAe =
+                (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', aePrimaryQueue, { primaryCount: 2 })) ||
+                (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', aeFallbackQueue, { primaryCount: 0 }));
             }
             if (anivexaAe) {
               let aeSubs: Array<{ lang: string; url: string; source?: string }> =
@@ -4282,7 +4348,7 @@ async function buildExpressApp(): Promise<express.Express> {
                   ? false
                   : await hasAnivexaAudioMode(
                       worker,
-                      aeFallbackQueue,
+                      [...aePrimaryQueue, ...aeFallbackQueue],
                       targetId,
                       episodeNum,
                       otherMode,
@@ -4376,7 +4442,8 @@ async function buildExpressApp(): Promise<express.Express> {
 
       const sePromise = (async () => {
         try {
-          const seBackupQueue = ['anizone', 'reanime', 'anipm', 'anikoto', 'kaa', 'animegg'];
+          const sePrimaryQueue = ['anizone', 'senshi', 'aniwaves'];
+          const seBackupQueue = ['anizone', 'senshi', 'aniwaves', 'kaa', 'anikoto', 'reanime', 'anipm'];
           const runPrimarySe = async () => {
             const seResolved = await resolveAniembedSeStream({
               anilistId: targetId,
@@ -4457,21 +4524,15 @@ async function buildExpressApp(): Promise<express.Express> {
             if (!/^\d+$/.test(targetId)) return null;
             let fallbackMode: 'sub' | 'dub' = audioMode;
             let dubFallbackUsed = false;
-            let anivexaSe = await resolveAnivexaHlsStream(
-              targetId,
-              episodeNum,
-              audioMode,
-              seBackupQueue
-            );
+            let anivexaSe =
+              (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, sePrimaryQueue, { primaryCount: 0 })) ||
+              (await resolveAnivexaHlsStream(targetId, episodeNum, audioMode, seBackupQueue, { primaryCount: 0 }));
             if (!anivexaSe && audioMode === 'dub') {
               dubFallbackUsed = true;
               fallbackMode = 'sub';
-              anivexaSe = await resolveAnivexaHlsStream(
-                targetId,
-                episodeNum,
-                'sub',
-                seBackupQueue
-              );
+              anivexaSe =
+                (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', sePrimaryQueue, { primaryCount: 0 })) ||
+                (await resolveAnivexaHlsStream(targetId, episodeNum, 'sub', seBackupQueue, { primaryCount: 0 }));
             }
             if (!anivexaSe) return null;
 
@@ -4546,50 +4607,12 @@ async function buildExpressApp(): Promise<express.Express> {
             };
           };
 
-          // Primary + automatic staggered backup after 1.2s
-          let seFinished = false;
-          const winnerSe = await new Promise<Awaited<ReturnType<typeof runPrimarySe>>>((resolve) => {
-            let pending = 2;
-            let backupStarted = false;
-            const settleNull = () => {
-              pending -= 1;
-              if (!seFinished && pending <= 0) {
-                seFinished = true;
-                resolve(null);
-              }
-            };
-            const accept = (res: Awaited<ReturnType<typeof runPrimarySe>>) => {
-              if (!seFinished && res) {
-                seFinished = true;
-                clearTimeout(staggerTimer);
-                resolve(res);
-              } else {
-                settleNull();
-              }
-            };
-            const triggerBackup = () => {
-              if (seFinished || backupStarted) return;
-              backupStarted = true;
-              void runBackupSe().then(accept, settleNull);
-            };
-            const staggerTimer = setTimeout(triggerBackup, 1200);
-            void runPrimarySe().then(
-              (res) => {
-                if (res) {
-                  accept(res);
-                } else {
-                  clearTimeout(staggerTimer);
-                  triggerBackup();
-                  settleNull();
-                }
-              },
-              () => {
-                clearTimeout(staggerTimer);
-                triggerBackup();
-                settleNull();
-              }
-            );
-          });
+          // Run primary Aniembed.se extractor to completion before ever trying failover nodes
+          const primarySeResult = await Promise.race([
+            runPrimarySe().catch(() => null),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5500)),
+          ]);
+          const winnerSe = primarySeResult || (await runBackupSe().catch(() => null));
 
           if (winnerSe) {
             resolvedWatchCache.set(seCacheKey, {
@@ -4637,7 +4660,8 @@ async function buildExpressApp(): Promise<express.Express> {
 
       const pmPromise = (async () => {
         try {
-          const pmBackupQueue = ['anipm', 'reanime', 'anikoto', 'anizone', 'kaa', 'animegg'];
+          const pmPrimaryProviders = ['anipm'];
+          const pmBackupQueue = ['senshi', 'anizone', 'anikoto', 'reanime', 'kaa', 'animegg'];
           const runPrimaryPm = async () => {
             const pmResolved = await resolveAniPmStream({
               anilistId: resolvedAniListId,
@@ -4714,14 +4738,15 @@ async function buildExpressApp(): Promise<express.Express> {
             };
           };
 
-          const runBackupPm = async () => {
+          const runAnivexaPmOnly = async () => {
             let fallbackMode: 'sub' | 'dub' = audioMode;
             let fallbackDubUnavailable = false;
             let anivexaPm = await resolveAnivexaHlsStream(
               resolvedAniListId,
               episodeNum,
               audioMode,
-              pmBackupQueue
+              pmPrimaryProviders,
+              { primaryCount: 1 }
             );
             if (!anivexaPm && audioMode === 'dub') {
               fallbackDubUnavailable = true;
@@ -4730,7 +4755,100 @@ async function buildExpressApp(): Promise<express.Express> {
                 resolvedAniListId,
                 episodeNum,
                 'sub',
-                pmBackupQueue
+                pmPrimaryProviders,
+                { primaryCount: 1 }
+              );
+            }
+            if (!anivexaPm) return null;
+
+            let pmSubs: Array<{ lang: string; url: string; source?: string }> =
+              anivexaPm.subtitles.map((s) => ({
+                ...s,
+                source: 'BURG',
+              }));
+            if (pmSubs.length > 0) {
+              recordSharedSubtitles(resolvedAniListId, episodeNum, pmSubs, 'BURG');
+            }
+            pmSubs = await ensureOpenSubtitlesAttached({
+              anilistId: resolvedAniListId,
+              episodeNum,
+              subs: pmSubs,
+              preferredLang: subLang,
+              titleHint: titleHintQuery,
+              openSubtitlesOnly: true,
+              nonBlocking: true,
+            });
+            const worker = await getAnivexaWorker().catch(() => null);
+            const otherMode: 'sub' | 'dub' = fallbackMode === 'sub' ? 'dub' : 'sub';
+            const otherModeAvail =
+              fallbackDubUnavailable || !worker
+                ? false
+                : await hasAnivexaAudioMode(
+                    worker,
+                    pmPrimaryProviders,
+                    resolvedAniListId,
+                    episodeNum,
+                    otherMode,
+                    1100,
+                    true
+                  );
+            const verifiedAudioTracks = mergeVerifiedAudioTracks(
+              anivexaPm.audioTracks || [],
+              fallbackMode === 'sub' ? true : otherModeAvail,
+              fallbackDubUnavailable ? false : fallbackMode === 'dub' ? true : otherModeAvail
+            );
+            const activeAudioTrack =
+              verifiedAudioTracks.find((t) =>
+                fallbackMode === 'dub' ? t.langCode === 'en' : t.langCode === 'ja' || t.isOriginal
+              ) ||
+              verifiedAudioTracks[0] ||
+              null;
+            return {
+              status: 200 as const,
+              payload: {
+                server: 'anipm-server',
+                provider: 'burg-server-3',
+                latencyMs: anivexaPm.latencyMs,
+                manifestPrewarmed: true,
+                dohProvider,
+                videoUrl: anivexaPm.proxiedUrl,
+                sources: [
+                  { quality: '1080p', url: anivexaPm.proxiedUrl },
+                  { quality: '720p', url: anivexaPm.proxiedUrl },
+                  { quality: '480p', url: anivexaPm.proxiedUrl },
+                ],
+                subtitles: pmSubs,
+                audioTracks: verifiedAudioTracks,
+                activeAudio: activeAudioTrack,
+                hasHindiDub: verifiedAudioTracks.some(
+                  (t) => t.langCode === 'hi' || /hindi/i.test(t.label)
+                ),
+                ...(fallbackDubUnavailable ? { audioModeFallback: 'sub' } : {}),
+                ...(anivexaPm.intro ? { intro: anivexaPm.intro } : {}),
+                ...(anivexaPm.outro ? { outro: anivexaPm.outro } : {}),
+              },
+            };
+          };
+
+          const runBackupPm = async () => {
+            let fallbackMode: 'sub' | 'dub' = audioMode;
+            let fallbackDubUnavailable = false;
+            let anivexaPm = await resolveAnivexaHlsStream(
+              resolvedAniListId,
+              episodeNum,
+              audioMode,
+              pmBackupQueue,
+              { primaryCount: 0 }
+            );
+            if (!anivexaPm && audioMode === 'dub') {
+              fallbackDubUnavailable = true;
+              fallbackMode = 'sub';
+              anivexaPm = await resolveAnivexaHlsStream(
+                resolvedAniListId,
+                episodeNum,
+                'sub',
+                pmBackupQueue,
+                { primaryCount: 0 }
               );
             }
             if (!anivexaPm) return null;
@@ -4804,50 +4922,36 @@ async function buildExpressApp(): Promise<express.Express> {
             };
           };
 
-          // Primary + automatic staggered backup after 1.2s
-          let pmFinished = false;
-          const winnerPm = await new Promise<Awaited<ReturnType<typeof runPrimaryPm>>>((resolve) => {
+          // Race ONLY the two dedicated Ani.pm extractors first; only fall back if both fail
+          const primaryPmResult = await new Promise<Awaited<ReturnType<typeof runPrimaryPm>>>((resolve) => {
+            let done = false;
             let pending = 2;
-            let backupStarted = false;
-            const settleNull = () => {
+            const timeout = setTimeout(() => {
+              if (!done) {
+                done = true;
+                resolve(null);
+              }
+            }, 5500);
+            const finishOne = (res: Awaited<ReturnType<typeof runPrimaryPm>>) => {
+              if (done) return;
+              if (res) {
+                done = true;
+                clearTimeout(timeout);
+                resolve(res);
+                return;
+              }
               pending -= 1;
-              if (!pmFinished && pending <= 0) {
-                pmFinished = true;
+              if (pending <= 0) {
+                done = true;
+                clearTimeout(timeout);
                 resolve(null);
               }
             };
-            const accept = (res: Awaited<ReturnType<typeof runPrimaryPm>>) => {
-              if (!pmFinished && res) {
-                pmFinished = true;
-                clearTimeout(staggerTimer);
-                resolve(res);
-              } else {
-                settleNull();
-              }
-            };
-            const triggerBackup = () => {
-              if (pmFinished || backupStarted) return;
-              backupStarted = true;
-              void runBackupPm().then(accept, settleNull);
-            };
-            const staggerTimer = setTimeout(triggerBackup, 1200);
-            void runPrimaryPm().then(
-              (res) => {
-                if (res) {
-                  accept(res);
-                } else {
-                  clearTimeout(staggerTimer);
-                  triggerBackup();
-                  settleNull();
-                }
-              },
-              () => {
-                clearTimeout(staggerTimer);
-                triggerBackup();
-                settleNull();
-              }
-            );
+            void runPrimaryPm().then(finishOne, () => finishOne(null));
+            void runAnivexaPmOnly().then(finishOne, () => finishOne(null));
           });
+
+          const winnerPm = primaryPmResult || (await runBackupPm().catch(() => null));
 
           if (winnerPm) {
             resolvedWatchCache.set(pmCacheKey, {
@@ -4893,13 +4997,13 @@ async function buildExpressApp(): Promise<express.Express> {
       if (srv === 'auto' || srv === 'automatic' || srv === 'probe') {
         return ALL_ANIVEXA_PROVIDERS;
       }
-      // Primary node first, followed by healthy BURG failover nodes so every server stays reliable
+      // Primary node first, followed by healthy BURG failover nodes so every server keeps its own video source
       const primaryWithFailoverMap: Record<string, string[]> = {
-        'reanime-server': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg', 'senshi', 'aniwaves'],
-        reanime: ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg', 'senshi', 'aniwaves'],
-        'server1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
-        'server-1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
-        'burg server 1': ['reanime', 'anipm', 'anikoto', 'anizone', 'kaa', 'animegg'],
+        'reanime-server': ['reanime', 'senshi', 'animenosub', 'animeonsen', 'anizone', 'anikoto', 'anipm', 'kaa'],
+        reanime: ['reanime', 'senshi', 'animenosub', 'animeonsen', 'anizone', 'anikoto', 'anipm', 'kaa'],
+        'server1': ['reanime', 'senshi', 'anizone', 'anikoto', 'anipm', 'kaa'],
+        'server-1': ['reanime', 'senshi', 'anizone', 'anikoto', 'anipm', 'kaa'],
+        'burg server 1': ['reanime', 'senshi', 'anizone', 'anikoto', 'anipm', 'kaa'],
         'hianime-server': ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'],
         hianime: ['anikoto', 'reanime', 'anipm', 'anizone', 'kaa', 'animegg'],
         'anipm-server': ['anipm', 'reanime', 'anikoto', 'anizone', 'kaa', 'animegg'],
@@ -5606,7 +5710,11 @@ async function buildExpressApp(): Promise<express.Express> {
 
   const isSafePublicHttpUrl = (rawUrl: string): URL | null => {
     try {
-      const parsed = new URL(rawUrl);
+      let cleaned = String(rawUrl || '').trim();
+      if (/^http:\/\/burgani\.vercel\.app(?:[/?#:].*)?$/i.test(cleaned)) {
+        cleaned = cleaned.replace(/^http:\/\//i, 'https://');
+      }
+      const parsed = new URL(cleaned);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
       if (parsed.username || parsed.password) return null;
       const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
@@ -5665,12 +5773,7 @@ async function buildExpressApp(): Promise<express.Express> {
       headers.Origin = safeReferer.origin;
     }
 
-    const isServerless = Boolean(
-      process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
-    );
-    const disableWreq =
-      process.env.BURG_DISABLE_WREQ === '1' ||
-      (isServerless && process.env.BURG_FORCE_WREQ !== '1');
+    const disableWreq = process.env.BURG_DISABLE_WREQ === '1';
     const preferWreq =
       !disableWreq && (host.includes('settlar.io') || host.includes('ani.pm'));
 
@@ -5792,32 +5895,35 @@ async function buildExpressApp(): Promise<express.Express> {
     targetUrl: string,
     referer?: string,
     pkey?: string,
-    unwrap = false
+    unwrap = false,
+    prefix = ''
   ): string => {
     const params = new URLSearchParams({ url: targetUrl });
     if (referer) params.set('referer', referer);
     if (pkey) params.set('pkey', pkey);
     if (unwrap) params.set('unwrap', '1');
-    return `/api/hls-proxy?${params.toString()}`;
+    if (prefix) params.set('abs', '1');
+    return `${prefix}/api/hls-proxy?${params.toString()}`;
   };
 
-  const buildMediaProxyUrl = (targetUrl: string, referer?: string): string => {
+  const buildMediaProxyUrl = (targetUrl: string, referer?: string, prefix = ''): string => {
     const params = new URLSearchParams({ url: targetUrl });
     if (referer) params.set('referer', referer);
-    return `/api/media-proxy?${params.toString()}`;
+    return `${prefix}/api/media-proxy?${params.toString()}`;
   };
 
-  const buildSubProxyUrl = (targetUrl: string, referer?: string): string => {
+  const buildSubProxyUrl = (targetUrl: string, referer?: string, prefix = ''): string => {
     const params = new URLSearchParams({ url: targetUrl });
     if (referer) params.set('referer', referer);
-    return `/api/sub-proxy?${params.toString()}`;
+    return `${prefix}/api/sub-proxy?${params.toString()}`;
   };
 
   const rewriteM3u8Manifest = (
     manifestText: string,
     baseUrl: string,
     referer?: string,
-    pkey?: string
+    pkey?: string,
+    prefix = ''
   ): string => {
     const hasFlixSegments = Boolean(pkey);
     const resolveUri = (rawRef: string) => {
@@ -5838,8 +5944,8 @@ async function buildExpressApp(): Promise<express.Express> {
             const abs = resolveUri(rawUri);
             const isSub = /\.vtt(\?|$)/i.test(abs);
             const proxied = isSub
-              ? buildSubProxyUrl(abs, referer)
-              : buildHlsProxyUrl(abs, referer, pkey, false);
+              ? buildSubProxyUrl(abs, referer, prefix)
+              : buildHlsProxyUrl(abs, referer, pkey, false, prefix);
             return `URI="${proxied}"`;
           });
         }
@@ -5849,7 +5955,8 @@ async function buildExpressApp(): Promise<express.Express> {
           absUrl,
           referer,
           pkey,
-          !isChildM3u8 && hasFlixSegments
+          !isChildM3u8 && hasFlixSegments,
+          prefix
         );
       })
       .join('\n');
@@ -6303,7 +6410,7 @@ async function buildExpressApp(): Promise<express.Express> {
         let res: globalThis.Response;
         try {
           res = await Promise.race([
-            worker.fetch(new Request(`http://localhost:${PORT}${watchPath}`), {
+            worker.fetch(new Request(`https://burg.internal${watchPath}`), {
               API_VERSION: '2.3',
             }),
             new Promise<never>((_resolve, reject) => {
@@ -6335,6 +6442,7 @@ async function buildExpressApp(): Promise<express.Express> {
             server?: string;
             audio?: string;
             referer?: string;
+            headers?: { Referer?: string; referer?: string };
             playlist_key?: string;
             key?: string;
             intro?: { start?: number; end?: number } | null;
@@ -6377,14 +6485,19 @@ async function buildExpressApp(): Promise<express.Express> {
         ];
 
         const getCandMeta = (cand: (typeof orderedCandidates)[number]) => {
+          const headerReferer = cand.headers?.Referer || cand.headers?.referer;
           const candReferer =
             typeof cand.referer === 'string' && cand.referer
               ? cand.referer
-              : provider === 'reanime'
-                ? 'https://flixcloud.cc/'
-                : provider === 'anipm'
-                  ? 'https://embed.settlar.io/'
-                  : undefined;
+              : typeof headerReferer === 'string' && headerReferer
+                ? headerReferer
+                : provider === 'reanime'
+                  ? 'https://flixcloud.cc/'
+                  : provider === 'anipm'
+                    ? 'https://embed.settlar.io/'
+                    : provider === 'kaa'
+                      ? 'https://krussdomi.com/'
+                      : undefined;
           const candPkey =
             typeof cand.playlist_key === 'string' && cand.playlist_key
               ? cand.playlist_key
@@ -6412,6 +6525,25 @@ async function buildExpressApp(): Promise<express.Express> {
                 );
                 if (!probe.ok) throw new Error('Manifest check failed');
                 candidateAudioTracks = probe.audioTracks;
+              } else {
+                const mediaTarget = isSafePublicHttpUrl(candidate.url);
+                if (!mediaTarget) throw new Error('Unsafe media URL');
+                const safeRef = candReferer ? isSafePublicHttpUrl(candReferer) : null;
+                const mediaCheck = await fetch(mediaTarget.href, {
+                  method: 'GET',
+                  headers: {
+                    'User-Agent': ANIVEXA_UA,
+                    Range: 'bytes=0-63',
+                    ...(safeRef ? { Referer: safeRef.href, Origin: safeRef.origin } : {}),
+                  },
+                  signal: AbortSignal.any
+                    ? AbortSignal.any([candRaceController.signal, AbortSignal.timeout(2800)])
+                    : AbortSignal.timeout(2800),
+                }).catch(() => null);
+                const ctype = (mediaCheck?.headers.get('content-type') || '').toLowerCase();
+                if (!mediaCheck || !mediaCheck.ok || ctype.includes('text/html')) {
+                  throw new Error('Media stream unreachable');
+                }
               }
               candRaceController.abort();
               return { candidate, candidateAudioTracks };
@@ -6537,67 +6669,65 @@ async function buildExpressApp(): Promise<express.Express> {
     anilistId: string,
     episodeNum: number,
     audioMode: 'sub' | 'dub',
-    providers: string[]
+    providers: string[],
+    options?: { primaryCount?: number }
   ): Promise<AnivexaResolvedStream | null> => {
     const worker = await getAnivexaWorker();
     const uniqueProviders = Array.from(new Set(providers));
     if (uniqueProviders.length === 0) return null;
 
-    const rankedProviders = rankProvidersByHealth(uniqueProviders);
-    const raceController = new AbortController();
+    // Preserve each server's dedicated primary provider(s) strictly BEFORE racing failover nodes
+    const requestedPrimaryCount =
+      typeof options?.primaryCount === 'number'
+        ? Math.max(0, Math.min(uniqueProviders.length, options.primaryCount))
+        : 1;
+    const primaryProviders = uniqueProviders.slice(0, requestedPrimaryCount);
+    const failoverProviders = rankProvidersByHealth(uniqueProviders.slice(requestedPrimaryCount));
 
-    // Probe all available API providers simultaneously in parallel; abort losing probes as soon as fastest verified manifest responds
-    try {
-      const winner = await Promise.any(
-        rankedProviders.map((provider, idx) =>
-          fetchSingleAnivexaProvider(
-            worker,
-            provider,
-            anilistId,
-            episodeNum,
-            audioMode,
-            idx < 5 ? 6500 : 5000,
-            raceController.signal
+    const raceSubset = async (subset: string[], bypassCooldown = false): Promise<AnivexaResolvedStream | null> => {
+      if (subset.length === 0) return null;
+      const raceController = new AbortController();
+      try {
+        const winner = await Promise.any(
+          subset.map((provider, idx) =>
+            fetchSingleAnivexaProvider(
+              worker,
+              provider,
+              anilistId,
+              episodeNum,
+              audioMode,
+              idx < 5 ? 6500 : 5000,
+              raceController.signal,
+              bypassCooldown
+            )
           )
-        )
-      );
-      raceController.abort();
-      return {
-        ...winner,
-        probedCount: rankedProviders.length,
-      };
-    } catch {
-      raceController.abort();
+        );
+        raceController.abort();
+        return {
+          ...winner,
+          probedCount: uniqueProviders.length,
+        };
+      } catch {
+        raceController.abort();
+        return null;
+      }
+    };
+
+    if (primaryProviders.length > 0) {
+      const primaryWinner = await raceSubset(primaryProviders, false);
+      if (primaryWinner) return primaryWinner;
     }
 
-    // If cooldowns blocked everything, make one fast parallel recovery pass ignoring cooldowns on top 4 providers
-    const recoveryController = new AbortController();
-    try {
-      const recoverySubset = uniqueProviders.slice(0, 4);
-      const recovered = await Promise.any(
-        recoverySubset.map((provider) =>
-          fetchSingleAnivexaProvider(
-            worker,
-            provider,
-            anilistId,
-            episodeNum,
-            audioMode,
-            4000,
-            recoveryController.signal,
-            true
-          )
-        )
-      );
-      recoveryController.abort();
-      return {
-        ...recovered,
-        probedCount: recoverySubset.length,
-      };
-    } catch {
-      recoveryController.abort();
+    if (failoverProviders.length > 0) {
+      const failoverWinner = await raceSubset(failoverProviders, false);
+      if (failoverWinner) return failoverWinner;
     }
 
-    return null;
+    // If cooldowns blocked everything, make one fast parallel recovery pass ignoring cooldowns
+    const recoveryPrimary = await raceSubset(primaryProviders.slice(0, 2), true);
+    if (recoveryPrimary) return recoveryPrimary;
+
+    return raceSubset(failoverProviders.slice(0, 3), true);
   };
 
   const hasAnivexaAudioMode = async (
@@ -6636,7 +6766,7 @@ async function buildExpressApp(): Promise<express.Express> {
           subset.map(async (prov) => {
             const watchPath = `/watch/${prov}/${cleanId}/${audioMode}/${prov}-${episodeNum}`;
             const res = await Promise.race([
-              worker.fetch(new Request(`http://localhost:${PORT}${watchPath}`), {
+              worker.fetch(new Request(`https://burg.internal${watchPath}`), {
                 API_VERSION: '2.3',
               }),
               new Promise<never>((_resolve, reject) => {
@@ -6900,7 +7030,7 @@ async function buildExpressApp(): Promise<express.Express> {
     return realSubs;
   };
 
-  app.get('/api/hls-proxy', async (req: Request, res: Response) => {
+  const handleHlsOrGenericProxy = async (req: Request, res: Response, mode: 'hls' | 'generic') => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const referer = typeof req.query.referer === 'string' ? req.query.referer.trim() : '';
     const pkey = typeof req.query.pkey === 'string' ? req.query.pkey.trim() : '';
@@ -6908,11 +7038,18 @@ async function buildExpressApp(): Promise<express.Express> {
 
     const targetUrl = isSafePublicHttpUrl(rawUrl);
     if (!targetUrl) {
-      res.status(400).send('Invalid or disallowed upstream stream URL');
+      res.status(400).json({ error: 'Invalid or disallowed upstream stream URL', status: 400, url: rawUrl });
       return;
     }
 
-    const manifestCacheKey = `${targetUrl.href}|${referer}|${pkey}`;
+    const reqOriginHeader = String(req.headers.origin || '').trim();
+    const appOrigin = getAppBaseUrl(req);
+    const wantsAbsUrls =
+      req.query.abs === '1' ||
+      (Boolean(reqOriginHeader) && reqOriginHeader !== appOrigin && /^https?:\/\//i.test(appOrigin));
+    const proxyPrefix = wantsAbsUrls ? appOrigin : '';
+
+    const manifestCacheKey = `${mode}|${proxyPrefix}|${targetUrl.href}|${referer}|${pkey}`;
     if (!unwrap) {
       const cachedManifest = hlsManifestCache.get(manifestCacheKey);
       if (cachedManifest && cachedManifest.expiresAt > Date.now()) {
@@ -6973,7 +7110,8 @@ async function buildExpressApp(): Promise<express.Express> {
                 plainManifest,
                 finalUrl,
                 referer || undefined,
-                pkey || undefined
+                pkey || undefined,
+                proxyPrefix
               );
               if (hlsManifestCache.size > 400) {
                 hlsManifestCache.clear();
@@ -7026,6 +7164,14 @@ async function buildExpressApp(): Promise<express.Express> {
     } catch (err) {
       res.status(502).send((err as Error).message || 'HLS proxy error');
     }
+  };
+
+  app.get('/api/hls-proxy', async (req: Request, res: Response) => {
+    await handleHlsOrGenericProxy(req, res, 'hls');
+  });
+
+  app.get('/api/proxy', async (req: Request, res: Response) => {
+    await handleHlsOrGenericProxy(req, res, 'generic');
   });
 
   app.get('/api/sub-proxy', async (req: Request, res: Response) => {

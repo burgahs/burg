@@ -7,6 +7,7 @@ import {
   lookupAniListUserByName,
 } from '@/src/services/anilist';
 import type { AniListSyncedEntry, AniListViewerAccount } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 interface AniListLoginModalProps {
   onSuccess: (
@@ -35,7 +36,7 @@ export function AniListLoginModal({ onSuccess, onSkip }: AniListLoginModalProps)
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/auth/anilist/url', { signal: controller.signal })
+    fetch(resolveApiUrl('/api/auth/anilist/url'), { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { configured?: boolean; url?: string } | null) => {
         if (data?.url) {
@@ -99,7 +100,12 @@ export function AniListLoginModal({ onSuccess, onSkip }: AniListLoginModalProps)
 
     const handleMessage = (event: MessageEvent) => {
       const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      if (
+        origin !== window.location.origin &&
+        !origin.endsWith('.vercel.app') &&
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost')
+      ) {
         return;
       }
       handlePayload(

@@ -6,7 +6,6 @@ interface CatalogPaginationBarProps {
   lastPage: number;
   hasNextPage: boolean;
   isLoading?: boolean;
-  totalLabel?: string;
   onPageChange: (page: number) => void;
 }
 
@@ -15,25 +14,29 @@ export function CatalogPaginationBar({
   lastPage,
   hasNextPage,
   isLoading = false,
-  totalLabel,
   onPageChange,
 }: CatalogPaginationBarProps) {
-  const safeLast = Math.max(currentPage, lastPage, hasNextPage ? currentPage + 1 : currentPage);
-  if (safeLast <= 1 && !hasNextPage) {
+  const canGoNext = hasNextPage || currentPage < lastPage;
+  if (currentPage <= 1 && !canGoNext) {
     return null;
   }
 
-  const pageNumbers: (number | 'ellipsis-left' | 'ellipsis-right')[] = [];
-  if (safeLast <= 7) {
-    for (let i = 1; i <= safeLast; i += 1) pageNumbers.push(i);
-  } else {
+  const maxVisibleEnd = canGoNext
+    ? Math.max(currentPage + 1, Math.min(Math.max(currentPage + 2, 4), Math.max(lastPage, currentPage + 1)))
+    : currentPage;
+
+  const pageNumbers: (number | 'ellipsis-left')[] = [];
+  if (currentPage > 3) {
+    pageNumbers.push(1, 'ellipsis-left');
+  } else if (currentPage === 3) {
     pageNumbers.push(1);
-    const start = Math.max(2, currentPage - 1);
-    const end = Math.min(safeLast - 1, currentPage + 1);
-    if (start > 2) pageNumbers.push('ellipsis-left');
-    for (let i = start; i <= end; i += 1) pageNumbers.push(i);
-    if (end < safeLast - 1) pageNumbers.push('ellipsis-right');
-    pageNumbers.push(safeLast);
+  }
+
+  const windowStart = currentPage <= 2 ? 1 : currentPage - 1;
+  for (let i = windowStart; i <= maxVisibleEnd; i += 1) {
+    if (!pageNumbers.includes(i)) {
+      pageNumbers.push(i);
+    }
   }
 
   return (
@@ -42,8 +45,7 @@ export function CatalogPaginationBar({
       className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-white/[0.07]"
     >
       <p className="text-xs font-medium text-zinc-400 tabular-nums">
-        Page {currentPage} of {safeLast.toLocaleString()}
-        {totalLabel ? ` · ${totalLabel}` : ''}
+        Page {currentPage}
       </p>
 
       <div className="flex items-center flex-wrap justify-center gap-1.5">
@@ -62,7 +64,7 @@ export function CatalogPaginationBar({
         </button>
 
         {pageNumbers.map((entry) => {
-          if (entry === 'ellipsis-left' || entry === 'ellipsis-right') {
+          if (entry === 'ellipsis-left') {
             return (
               <span
                 key={entry}
@@ -106,7 +108,7 @@ export function CatalogPaginationBar({
 
         <button
           type="button"
-          disabled={(!hasNextPage && currentPage >= safeLast) || isLoading}
+          disabled={!canGoNext || isLoading}
           onClick={() => {
             triggerHaptic('light');
             onPageChange(currentPage + 1);

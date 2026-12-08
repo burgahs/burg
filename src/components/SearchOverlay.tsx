@@ -17,6 +17,7 @@ import {
   ensureMicrophoneAccess,
   markMicrophonePermissionGranted,
 } from '@/src/utils/microphone';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 interface SpeechRecognitionAlternativeLike {
   transcript?: string;
@@ -513,7 +514,7 @@ export function SearchOverlay({
       let json: { data?: AniPmPartnerTitle[] } | null = null;
       try {
         const proxyRes = await fetch(
-          `/api/anipm/titles?q=${encodeURIComponent(q)}&limit=25`
+          resolveApiUrl(`/api/anipm/titles?q=${encodeURIComponent(q)}&limit=25`)
         );
         if (proxyRes.ok) {
           json = (await proxyRes.json()) as { data?: AniPmPartnerTitle[] };
@@ -573,7 +574,7 @@ export function SearchOverlay({
 
       if (!json && !controller.signal.aborted) {
         const proxyRes = await fetch(
-          `/api/anipm/series/${encodeURIComponent(String(anilistId).trim())}`,
+          resolveApiUrl(`/api/anipm/series/${encodeURIComponent(String(anilistId).trim())}`),
           { signal: controller.signal }
         );
         if (proxyRes.ok) {
@@ -1448,10 +1449,10 @@ export function SearchOverlay({
               </div>
             ) : (
               <div id="searchResults" className="mt-3">
-                <p className="text-xs font-medium text-zinc-400 mb-3 tabular-nums">
+                <p className="text-xs font-medium text-zinc-400 mb-3">
                   {isSearching
                     ? `Searching AniList, MAL, Jikan, Kitsu & AniPM${trimmed ? ` for "${trimmed}"` : ''}...`
-                    : `${results.length} ${results.length === 1 ? 'title' : 'titles'} found${
+                    : `Matching anime${
                         isWorldwide && liveSourcesUsed.length > 0
                           ? ` · ${liveSourcesUsed.join(' · ')}`
                           : isWorldwide

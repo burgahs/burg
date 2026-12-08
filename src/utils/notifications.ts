@@ -1,4 +1,5 @@
 import type { LiveAiringEpisode, WeeklyScheduleItem } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 export type BrowserNotificationPermission = NotificationPermission | 'unsupported';
 
@@ -165,7 +166,7 @@ export async function getWebPushCapabilityState(): Promise<WebPushCapabilityStat
 
 async function fetchServerVapidPublicKey(): Promise<string | null> {
   try {
-    const res = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
+    const res = await fetch(resolveApiUrl('/api/push/vapid-public-key'), { cache: 'no-store' });
     if (!res.ok) return null;
     const data = (await res.json()) as { publicKey?: unknown };
     return typeof data.publicKey === 'string' && data.publicKey.trim()
@@ -239,7 +240,7 @@ export async function enableAndSyncWebPush(
   }
 
   try {
-    const res = await fetch('/api/push/subscribe', {
+    const res = await fetch(resolveApiUrl('/api/push/subscribe'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -283,7 +284,7 @@ export async function disableWebPush(): Promise<boolean> {
     const reg = await navigator.serviceWorker.getRegistration();
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     if (!sub) return true;
-    await fetch('/api/push/unsubscribe', {
+    await fetch(resolveApiUrl('/api/push/unsubscribe'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoint: sub.endpoint }),
@@ -309,7 +310,7 @@ export async function sendTestBackgroundPush(
     return { ok: false, error: 'Push subscription unavailable' };
   }
   try {
-    const res = await fetch('/api/push/test', {
+    const res = await fetch(resolveApiUrl('/api/push/test'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

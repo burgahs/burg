@@ -91,7 +91,15 @@ export function getConfiguredHiAnimeApiBase(): string {
 }
 
 export function hasExternalHiAnimeApiConfigured(): boolean {
-  return Boolean((process.env.HIANIME_API_URL || '').trim());
+  const raw = (process.env.HIANIME_API_URL || '').trim();
+  if (!raw) return false;
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+  );
+  if (isServerless && /localhost|127\.0\.0\.1|\[::1\]/i.test(raw)) {
+    return false;
+  }
+  return true;
 }
 
 function isExternalApiCoolingDown(): boolean {

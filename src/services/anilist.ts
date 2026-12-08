@@ -1,4 +1,5 @@
 import { preloadAniListImages } from '@/src/components/MediaImage';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 import { isTvOrLowSpecDevice } from '@/src/utils/tvNavigation';
 import type {
   AniListEntryStatus,
@@ -322,7 +323,7 @@ async function fetchSyncJson<T>(
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const res = await fetch(url, {
+    const res = await fetch(resolveApiUrl(url), {
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
@@ -439,6 +440,16 @@ const homeShelvesCache = new Map<string, { data: AniListHomeShelvesResult; expir
 const homeShelvesInFlight = new Map<string, Promise<AniListHomeShelvesResult>>();
 const browsePageCache = new Map<string, { data: AniListPagedResult; expiresAt: number }>();
 const browsePageInFlight = new Map<string, Promise<AniListPagedResult>>();
+interface BrowseSequenceEntry {
+  items: MediaTitle[];
+  nextRawPage: number;
+  hasNextRawPage: boolean;
+  lastPageEstimate: number;
+  totalEstimate: number;
+  expiresAt: number;
+}
+const browseSequenceCache = new Map<string, BrowseSequenceEntry>();
+const browseSequenceLocks = new Map<string, Promise<void>>();
 const layeredShowcaseCache = new Map<
   string,
   { data: AniListLayeredShowcaseResult; expiresAt: number }
@@ -1329,7 +1340,7 @@ export async function fetchAniListBrowsePage(options: {
   signal?: AbortSignal;
 }): Promise<AniListPagedResult> {
   const page = Math.max(1, Math.floor(options.page ?? 1));
-  const perPage = Math.min(48, Math.max(12, Math.floor(options.perPage ?? 24)));
+  const perPage = Math.min(48, Math.max(8, Math.floor(options.perPage ?? 8)));
   const genre = (options.genre || 'All').trim() || 'All';
   const format: AniListFormatFilter = options.format ?? 'All';
   const layer: AniListBrowseLayer = options.layer ?? 'popular';
@@ -1347,14 +1358,15 @@ export async function fetchAniListBrowsePage(options: {
     };
   }
 
-  const cacheKey = `${layer}::${format}::${genre.toLowerCase()}::p${page}::n${perPage}`;
-  const cached = browsePageCache.get(cacheKey);
+  const seqKey = `${layer}::${format}::${genre.toLowerCase()}`;
+  const pageCacheKey = `${seqKey}::p${page}::n${perPage}`;
+  const cached = browsePageCache.get(pageCacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    warmTitleImages(cached.data.items, 18);
+    warmTitleImages(cached.data.items, 12);
     return cached.data;
   }
 
-  const existing = browsePageInFlight.get(cacheKey);
+  const existing = browsePageInFlight.get(pageCacheKey);
   if (existing) return existing;
 
   const { genreIn, tagIn } = resolveAniListGenreOrTag(genre);
@@ -1363,6 +1375,7 @@ export async function fetchAniListBrowsePage(options: {
   const statusIn = layer === 'new-episodes' ? ['RELEASING'] : ['RELEASING', 'FINISHED'];
   const minPop = layer === 'top-rated' ? (format === 'Movie' ? 600 : 1200) : undefined;
   const overrideCat = format === 'Movie' ? 'Movie' : format === 'Series' ? 'Series' : undefined;
+  const RAW_BATCH_SIZE = 24;
 
   const query = `
     query (
@@ -1399,94 +1412,150 @@ export async function fetchAniListBrowsePage(options: {
     }
   `;
 
-  const variables: Record<string, unknown> = {
-    page,
-    perPage,
-    formats,
-    statusIn,
-    sort,
-  };
-  if (genreIn && genreIn.length > 0) variables.genres = genreIn;
-  if (tagIn && tagIn.length > 0) variables.tags = tagIn;
-  if (typeof minPop === 'number') variables.minPop = minPop;
-
   const reqPromise = (async (): Promise<AniListPagedResult> => {
-    const data = await runAniListQuery<{
-      Page: {
-        pageInfo: {
-          currentPage?: number | null;
-          lastPage?: number | null;
-          total?: number | null;
-          hasNextPage?: boolean | null;
-          perPage?: number | null;
+    // Serialize buffer growth per sequence key so page 1 -> 2 -> 3 slices are strictly disjoint
+    const prevLock = browseSequenceLocks.get(seqKey) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const myLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const chained = prevLock.then(() => myLock);
+    browseSequenceLocks.set(seqKey, chained);
+
+    await prevLock;
+    try {
+      let seq = browseSequenceCache.get(seqKey);
+      if (!seq || seq.expiresAt <= Date.now()) {
+        seq = {
+          items: [],
+          nextRawPage: 1,
+          hasNextRawPage: true,
+          lastPageEstimate: 1,
+          totalEstimate: 0,
+          expiresAt: Date.now() + 5 * 60 * 1000,
         };
-        media: (AniListMediaRaw & { seasonYear?: number | null })[];
+        browseSequenceCache.set(seqKey, seq);
+      }
+
+      const neededCount = page * perPage;
+      const hasGenreFilter = Boolean(genre && genre !== 'All');
+
+      // Seed live AniList AiringSchedule drops once at the very front of the sequence for new-episodes
+      if (
+        seq.nextRawPage === 1 &&
+        seq.items.length === 0 &&
+        layer === 'new-episodes' &&
+        Array.isArray(options.liveEpisodes) &&
+        options.liveEpisodes.length > 0
+      ) {
+        const liveMatches = options.liveEpisodes
+          .map((e) => e.media)
+          .filter((m) => {
+            if (m.category === 'Movie' || !m.poster) return false;
+            if (!hasGenreFilter) return true;
+            const gl = genre.toLowerCase();
+            return m.genres.some((g) => g.toLowerCase().includes(gl));
+          });
+        if (liveMatches.length > 0) {
+          seq.items = deduplicateByIdAndTitle(liveMatches);
+        }
+      }
+
+      let safetyFetches = 0;
+      while (seq.items.length < neededCount && seq.hasNextRawPage && safetyFetches < 3) {
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        safetyFetches += 1;
+
+        const variables: Record<string, unknown> = {
+          page: seq.nextRawPage,
+          perPage: RAW_BATCH_SIZE,
+          formats,
+          statusIn,
+          sort,
+        };
+        if (genreIn && genreIn.length > 0) variables.genres = genreIn;
+        if (tagIn && tagIn.length > 0) variables.tags = tagIn;
+        if (typeof minPop === 'number') variables.minPop = minPop;
+
+        const data = await runAniListQuery<{
+          Page: {
+            pageInfo: {
+              currentPage?: number | null;
+              lastPage?: number | null;
+              total?: number | null;
+              hasNextPage?: boolean | null;
+              perPage?: number | null;
+            };
+            media: (AniListMediaRaw & { seasonYear?: number | null })[];
+          };
+        }>(query, variables, signal, undefined, 7000);
+
+        const mapped = (data.Page?.media ?? [])
+          .filter((m) => m.format !== 'MUSIC' && m.status !== 'NOT_YET_RELEASED')
+          .map((m) => {
+            const item = normalizeCatalogueMedia(
+              m,
+              layer === 'top-rated' ? 'top-picks' : 'trending',
+              overrideCat
+            );
+            if (
+              hasGenreFilter &&
+              !item.genres.some((g) => g.toLowerCase() === genre.toLowerCase())
+            ) {
+              item.genres = [genre, ...item.genres].slice(0, 8);
+            }
+            return item;
+          });
+
+        seq.items = deduplicateByIdAndTitle([...seq.items, ...mapped]);
+        seq.nextRawPage += 1;
+
+        const pi = data.Page?.pageInfo;
+        seq.hasNextRawPage = Boolean(pi?.hasNextPage);
+        if (typeof pi?.total === 'number' && pi.total > 0) {
+          seq.totalEstimate = pi.total;
+          seq.lastPageEstimate = Math.max(1, Math.ceil(pi.total / perPage));
+        }
+        seq.expiresAt = Date.now() + 5 * 60 * 1000;
+      }
+
+      const startIdx = (page - 1) * perPage;
+      const pageItems = seq.items.slice(startIdx, startIdx + perPage);
+      const hasNextPage = seq.items.length > startIdx + perPage || seq.hasNextRawPage;
+      const estimatedLastPage = Math.max(
+        page + (hasNextPage ? 1 : 0),
+        Math.ceil(seq.items.length / perPage) + (seq.hasNextRawPage ? 1 : 0),
+        seq.lastPageEstimate
+      );
+
+      const result: AniListPagedResult = {
+        items: pageItems,
+        currentPage: page,
+        lastPage: estimatedLastPage,
+        total: Math.max(seq.totalEstimate, seq.items.length),
+        hasNextPage,
+        perPage,
       };
-    }>(query, variables, signal, undefined, 7000);
 
-    const hasGenreFilter = Boolean(genre && genre !== 'All');
-    let mapped = deduplicateByIdAndTitle(
-      (data.Page?.media ?? [])
-        .filter((m) => m.format !== 'MUSIC' && m.status !== 'NOT_YET_RELEASED')
-        .map((m) => {
-          const item = normalizeCatalogueMedia(
-            m,
-            layer === 'top-rated' ? 'top-picks' : 'trending',
-            overrideCat
-          );
-          if (
-            hasGenreFilter &&
-            !item.genres.some((g) => g.toLowerCase() === genre.toLowerCase())
-          ) {
-            item.genres = [genre, ...item.genres].slice(0, 8);
-          }
-          return item;
-        })
-    );
-
-    // On Page 1 of New Episodes, lead with live AniList AiringSchedule drops matching format/genre
-    if (layer === 'new-episodes' && page === 1 && Array.isArray(options.liveEpisodes)) {
-      const liveMatches = options.liveEpisodes
-        .map((e) => e.media)
-        .filter((m) => {
-          if (m.category === 'Movie' || !m.poster) return false;
-          if (!hasGenreFilter) return true;
-          const gl = genre.toLowerCase();
-          return m.genres.some((g) => g.toLowerCase().includes(gl));
-        });
-      if (liveMatches.length > 0) {
-        mapped = deduplicateByIdAndTitle([...liveMatches, ...mapped]).slice(0, perPage);
+      browsePageCache.set(pageCacheKey, {
+        data: result,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+      warmTitleImages(pageItems, 12);
+      return result;
+    } finally {
+      releaseLock();
+      if (browseSequenceLocks.get(seqKey) === chained) {
+        browseSequenceLocks.delete(seqKey);
       }
     }
-
-    const pi = data.Page?.pageInfo;
-    const total = typeof pi?.total === 'number' && pi.total > 0 ? pi.total : mapped.length;
-    const rawLast =
-      typeof pi?.lastPage === 'number' && pi.lastPage > 0
-        ? pi.lastPage
-        : Math.max(1, Math.ceil(total / perPage));
-    const currentPage = typeof pi?.currentPage === 'number' && pi.currentPage > 0 ? pi.currentPage : page;
-
-    const result: AniListPagedResult = {
-      items: mapped,
-      currentPage,
-      lastPage: Math.max(currentPage, rawLast),
-      total,
-      hasNextPage: Boolean(pi?.hasNextPage),
-      perPage,
-    };
-
-    browsePageCache.set(cacheKey, {
-      data: result,
-      expiresAt: Date.now() + 5 * 60 * 1000,
-    });
-    warmTitleImages(mapped, 18);
-    return result;
   })().finally(() => {
-    browsePageInFlight.delete(cacheKey);
+    browsePageInFlight.delete(pageCacheKey);
   });
 
-  browsePageInFlight.set(cacheKey, reqPromise);
+  browsePageInFlight.set(pageCacheKey, reqPromise);
   return reqPromise;
 }
 
@@ -1873,7 +1942,7 @@ async function fetchWatchingListRaw(
 
   if (!token && account.sessionToken) {
     try {
-      const res = await fetch('/api/sync/anilist/watching', {
+      const res = await fetch(resolveApiUrl('/api/sync/anilist/watching'), {
         headers: {
           Authorization: `Bearer ${account.sessionToken}`,
         },

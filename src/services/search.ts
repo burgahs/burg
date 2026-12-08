@@ -5,6 +5,7 @@ import {
   searchAniList,
 } from '@/src/services/anilist';
 import type { MediaTitle } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 export interface MultiApiSearchResponse {
   results: MediaTitle[];
@@ -491,7 +492,7 @@ export async function searchAllAnimeApis(
     defaultSourceLabel: string
   ): Promise<{ ok: boolean; source: string; results: MediaTitle[] }> => {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(resolveApiUrl(endpoint), {
         headers: { Accept: 'application/json' },
         signal,
       });
@@ -719,7 +720,7 @@ export async function resolveAnimeDetailsAnySource(
     const preferredLookupTitle = title.englishTitle || title.title;
     if (preferredLookupTitle) params.set('title', preferredLookupTitle);
 
-    const res = await fetch(`/api/anime/details?${params.toString()}`, {
+    const res = await fetch(resolveApiUrl(`/api/anime/details?${params.toString()}`), {
       headers: { Accept: 'application/json' },
       signal,
     });

@@ -11,6 +11,7 @@ import type {
   MediaTitle,
   WeeklyScheduleItem,
 } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 const KITSU_BASE_URL = 'https://kitsu.io/api/edge';
 const JIKAN_BASE_URL = 'https://api.jikan.moe/v4';
@@ -768,7 +769,7 @@ async function fetchKitsuCurrentAiringSchedule(
   let pagePayloads: KitsuPageShape[] = [];
 
   try {
-    const syncRes = await fetch('/api/sync/kitsu/schedule', {
+    const syncRes = await fetch(resolveApiUrl('/api/sync/kitsu/schedule'), {
       signal,
       headers: { Accept: 'application/json' },
     });
@@ -826,7 +827,7 @@ async function fetchJikanWeeklySchedule(
   try {
     let rows: JikanScheduleItem[] = [];
     try {
-      const syncRes = await fetch('/api/sync/jikan/schedule', {
+      const syncRes = await fetch(resolveApiUrl('/api/sync/jikan/schedule'), {
         signal: controller.signal,
         headers: { Accept: 'application/json' },
       });
@@ -892,7 +893,7 @@ export async function syncKitsuJikanWeeklySchedule(params: {
       const onAbort = () => c.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        const res = await fetch('/api/sync/schedule', {
+        const res = await fetch(resolveApiUrl('/api/sync/schedule'), {
           headers: { Accept: 'application/json' },
           signal: c.signal,
         });

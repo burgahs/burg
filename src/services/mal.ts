@@ -6,6 +6,7 @@ import type {
   MalViewerAccount,
   MediaTitle,
 } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 export const MAL_SESSION_STORAGE_KEY = 'mal_session_token';
 
@@ -129,7 +130,7 @@ function mapMalEntryToMediaTitle(item: RawMalListItem): MalSyncedEntry {
 }
 
 export async function fetchMalAuthUrl(signal?: AbortSignal): Promise<MalAuthUrlResponse> {
-  const res = await fetch('/api/auth/mal/url', { signal });
+  const res = await fetch(resolveApiUrl('/api/auth/mal/url'), { signal });
   if (!res.ok) {
     throw new Error(`Unable to start MyAnimeList sign-in (${res.status})`);
   }
@@ -140,7 +141,7 @@ export async function fetchMalAuthStatus(
   state: string,
   signal?: AbortSignal
 ): Promise<MalAuthStatusResponse> {
-  const res = await fetch(`/api/auth/mal/status?state=${encodeURIComponent(state)}`, {
+  const res = await fetch(resolveApiUrl(`/api/auth/mal/status?state=${encodeURIComponent(state)}`), {
     credentials: 'include',
     signal,
   });
@@ -154,7 +155,7 @@ export async function loginMalWithUsername(
   username: string,
   signal?: AbortSignal
 ): Promise<{ viewer: MalViewerAccount; entries: MalSyncedEntry[] }> {
-  const res = await fetch('/api/mal/login', {
+  const res = await fetch(resolveApiUrl('/api/mal/login'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -193,7 +194,7 @@ export async function fetchMalSessionAndList(
   if (sessionToken) {
     headers.Authorization = `Bearer ${sessionToken}`;
   }
-  const res = await fetch('/api/sync/mal/animelist', {
+  const res = await fetch(resolveApiUrl('/api/sync/mal/animelist'), {
     headers,
     credentials: 'include',
     signal,
@@ -237,7 +238,7 @@ export async function syncEpisodeToMal(
   if (sessionToken) {
     headers.Authorization = `Bearer ${sessionToken}`;
   }
-  const res = await fetch('/api/sync/mal/progress', {
+  const res = await fetch(resolveApiUrl('/api/sync/mal/progress'), {
     method: 'POST',
     headers,
     credentials: 'include',
@@ -251,7 +252,7 @@ export async function logoutMalSession(sessionToken?: string | null): Promise<vo
   if (sessionToken) {
     headers.Authorization = `Bearer ${sessionToken}`;
   }
-  await fetch('/api/auth/mal/logout', {
+  await fetch(resolveApiUrl('/api/auth/mal/logout'), {
     method: 'POST',
     headers,
     credentials: 'include',

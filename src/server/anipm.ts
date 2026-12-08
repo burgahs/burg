@@ -99,13 +99,7 @@ async function fetchJsonWithTimeout<T>(
   const safeTarget = isSafePublicHttpUrl(url);
   if (!safeTarget) return { ok: false, status: 400, data: null };
 
-  const isServerless = Boolean(
-    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
-  );
-  const wreqAllowed =
-    useWreq &&
-    process.env.BURG_DISABLE_WREQ !== '1' &&
-    (!isServerless || process.env.BURG_FORCE_WREQ === '1');
+  const wreqAllowed = useWreq && process.env.BURG_DISABLE_WREQ !== '1';
 
   const deadline = Date.now() + timeoutMs;
 

@@ -101,6 +101,7 @@ import {
   stopAllVideos,
 } from '@/src/utils/videoControl';
 import { triggerHaptic } from '@/src/utils/haptics';
+import { ensureHttpsOrProxiedStreamUrl } from '@/src/utils/apiUrl';
 import {
   ensureTvInitialFocus,
   getColorRemoteKey,
@@ -195,6 +196,28 @@ function isSameOriginMediaUrl(url?: string | null): boolean {
   return false;
 }
 
+function extractErrorDebugInfo(
+  err: unknown,
+  fallbackUrl?: string
+): { status?: string | number; url?: string } | null {
+  if (!err || typeof err !== 'object') {
+    return fallbackUrl ? { url: fallbackUrl } : null;
+  }
+  const e = err as {
+    httpStatus?: number | string;
+    status?: number | string;
+    failedUrl?: string;
+    url?: string;
+  };
+  const status = e.httpStatus ?? e.status;
+  const url = e.failedUrl || e.url || fallbackUrl;
+  if (status === undefined && !url) return null;
+  return {
+    ...(status !== undefined && status !== '' ? { status } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
 function findCueTextAtTime(cues: ParsedSubtitleCue[], t: number): string {
   if (cues.length === 0) return '';
   let lo = 0;
@@ -212,7 +235,7 @@ function findCueTextAtTime(cues: ParsedSubtitleCue[], t: number): string {
   if (idx < 0) return '';
   const activeLines: string[] = [];
   const seenNormalized = new Set<string>();
-  for (let i = Math.max(0, idx - 6); i <= Math.min(cues.length - 1, idx + 4); i += 1) {
+  for (let i = Math.max(0, idx - 24); i <= Math.min(cues.length - 1, idx + 4); i += 1) {
     const cue = cues[i];
     if (t >= cue.start && t <= cue.end && cue.text) {
       const norm = cue.text.replace(/\s+/g, ' ').trim();
@@ -821,6 +844,10 @@ export function VideoPlayerModal({
   const [serverToast, setServerToast] = useState<string | null>(null);
   const [serverToastVisible, setServerToastVisible] = useState(false);
   const [embedError, setEmbedError] = useState<string | null>(null);
+  const [streamDebugInfo, setStreamDebugInfo] = useState<{
+    status?: string | number;
+    url?: string;
+  } | null>(null);
   const [iframeInstanceKey, setIframeInstanceKey] = useState<number>(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPiP, setIsPiP] = useState(false);
@@ -927,6 +954,7 @@ export function VideoPlayerModal({
         setStreamSources([]);
         setStreamSubtitles([]);
         setEmbedError(null);
+        setStreamDebugInfo(null);
         setVideoReady(false);
         setIsLoadingEpisode(false);
         setIsPlaying(false);
@@ -1143,12 +1171,14 @@ export function VideoPlayerModal({
   const embedReqIdRef = useRef<number>(0);
 
   const openSubAttemptKeyRef = useRef<string>('');
+  const streamSubtitlesRef = useRef<StreamSubtitle[]>(streamSubtitles);
+  streamSubtitlesRef.current = streamSubtitles;
 
   const activeSubtitleTrackUrl = useMemo(() => {
     const pref = String(subtitleLanguage || 'English');
     if (streamSubtitles.length > 0) {
       const matched = pickBestSubtitleTrackForLanguage(streamSubtitles, pref);
-      if (matched?.url) return matched.url;
+      if (matched?.url) return ensureHttpsOrProxiedStreamUrl(matched.url, 'sub');
     }
     return '';
   }, [streamSubtitles, subtitleLanguage]);
@@ -1532,6 +1562,8 @@ export function VideoPlayerModal({
         prevLoadedServerRef.current === targetServer?.id;
 
       setEmbedError(null);
+      setStreamDebugInfo(null);
+      openSubAttemptKeyRef.current = '';
 
       if (!targetServer) {
         cleanupHls();
@@ -1568,6 +1600,7 @@ export function VideoPlayerModal({
         setHlsAudioTracks([]);
         setAudioTracksVerified(false);
         setParsedSubtitleCues([]);
+        lastLiveCueRef.current = '';
         setLiveSubtitleCueText('');
         setNativeTrackCueText('');
       } else {
@@ -1579,6 +1612,7 @@ export function VideoPlayerModal({
         setStreamIntro(null);
         setStreamOutro(null);
         setParsedSubtitleCues([]);
+        lastLiveCueRef.current = '';
         setLiveSubtitleCueText('');
         setNativeTrackCueText('');
       }
@@ -1596,7 +1630,10 @@ export function VideoPlayerModal({
       setMediaDurationSeconds(null);
       setIsLoadingEpisode(true);
 
-      const triggerFallback = (errorReason?: string) => {
+      const triggerFallback = (
+        errorReason?: string,
+        debugInfo?: { status?: string | number; url?: string } | null
+      ) => {
         if (loadRequestIdRef.current !== requestId) return;
         // Never silently hijack a server manually chosen by the user
         if (manualServerSelectedRef.current) {
@@ -1604,6 +1641,7 @@ export function VideoPlayerModal({
           clearEmbedLoadTimers();
           setIsLoadingEpisode(false);
           setIsPlaying(false);
+          setStreamDebugInfo(debugInfo ?? null);
           setEmbedError(
             errorReason ||
               `${getServerShortName(targetServer.id)} stream is unavailable for this episode. Try another server or retry.`
@@ -1619,6 +1657,7 @@ export function VideoPlayerModal({
           clearEmbedLoadTimers();
           setIsLoadingEpisode(false);
           setIsPlaying(false);
+          setStreamDebugInfo(debugInfo ?? null);
           setEmbedError(errorReason || `${getServerShortName(targetServer.id)} failed.`);
           showServerNotice(`${getServerShortName(targetServer.id)} failed. Please retry.`);
           return;
@@ -1637,7 +1676,10 @@ export function VideoPlayerModal({
       if (!isKnownEmbed) {
         serverWatchdogTimerRef.current = window.setTimeout(() => {
           controller.abort();
-          triggerFallback();
+          triggerFallback('Stream request timed out after 18s', {
+            status: 'TIMEOUT',
+            url: targetServer.watchRoute || targetServer.id,
+          });
         }, 18500);
       }
 
@@ -1820,8 +1862,9 @@ export function VideoPlayerModal({
         }
         clearServerWatchdog();
         clearEmbedLoadTimers();
-        const errMessage = err instanceof Error ? err.message : undefined;
-        triggerFallback(errMessage);
+        const errMessage = err instanceof Error ? err.message : String(err || 'Stream failed');
+        const debugInfo = extractErrorDebugInfo(err, targetServer.watchRoute);
+        triggerFallback(errMessage, debugInfo);
       }
     },
     [
@@ -1851,6 +1894,7 @@ export function VideoPlayerModal({
     clearServerWatchdog();
     clearEmbedLoadTimers();
     setEmbedError(null);
+    setStreamDebugInfo(null);
     setVideoReady(false);
     setIsLoadingEpisode(true);
     showServerNotice(`Reloading EP ${episode.number}...`);
@@ -2110,10 +2154,32 @@ export function VideoPlayerModal({
 
   const syncLiveSubtitleForTime = useCallback(
     (mediaTime: number) => {
-      if (!subtitlesOn || parsedSubtitleCues.length === 0) {
+      if (!subtitlesOn) {
         if (lastLiveCueRef.current !== '') {
           lastLiveCueRef.current = '';
           setLiveSubtitleCueText('');
+        }
+        return;
+      }
+      if (parsedSubtitleCues.length === 0) {
+        if (lastLiveCueRef.current !== '') {
+          lastLiveCueRef.current = '';
+          setLiveSubtitleCueText('');
+        }
+        // Fallback poll active native TextTrack cues in case browser skipped cuechange after seek/stall
+        const videoEl = videoRef.current;
+        if (videoEl?.textTracks && !isEmbedStream) {
+          const texts: string[] = [];
+          for (let tIdx = 0; tIdx < videoEl.textTracks.length; tIdx += 1) {
+            const tr = videoEl.textTracks[tIdx];
+            if (tr.mode === 'disabled' || !tr.activeCues) continue;
+            for (let i = 0; i < tr.activeCues.length; i += 1) {
+              const cue = tr.activeCues[i] as VTTCue;
+              if (cue?.text) texts.push(cue.text);
+            }
+          }
+          const joined = texts.join('\n').trim();
+          setNativeTrackCueText((prev) => (prev === joined ? prev : joined));
         }
         return;
       }
@@ -2193,40 +2259,65 @@ export function VideoPlayerModal({
     }
   };
 
-  const handleVideoElementError = useCallback(() => {
-    if (!activeStreamUrl || isEmbedStream) return;
-    if (manualServerSelectedRef.current) {
+  const handleVideoElementError = useCallback(
+    (debugOverride?: { status?: string | number; url?: string; reason?: string }) => {
+      if (!activeStreamUrl || isEmbedStream) return;
+      const videoEl = videoRef.current;
+      const mediaErrCode = videoEl?.error?.code;
+      const fallbackStatus =
+        debugOverride?.status ??
+        (mediaErrCode ? `MEDIA_ERR_${mediaErrCode}` : undefined);
+      const fallbackUrl = debugOverride?.url || videoEl?.currentSrc || activeStreamUrl;
+      const resolvedDebug =
+        fallbackStatus !== undefined || fallbackUrl
+          ? {
+              ...(fallbackStatus !== undefined ? { status: fallbackStatus } : {}),
+              ...(fallbackUrl ? { url: fallbackUrl } : {}),
+            }
+          : null;
+
+      if (manualServerSelectedRef.current) {
+        clearServerWatchdog();
+        setIsLoadingEpisode(false);
+        setIsPlaying(false);
+        setStreamDebugInfo(resolvedDebug);
+        setEmbedError(
+          debugOverride?.reason ||
+            `${getServerShortName(selectedServer)} failed to play. Please retry or switch server.`
+        );
+        return;
+      }
+      const enabledPool = getOrderedEnabledServers(preferredServer);
+      if (enabledPool.length === 0) {
+        clearServerWatchdog();
+        setIsLoadingEpisode(false);
+        setIsPlaying(false);
+        setStreamDebugInfo(resolvedDebug);
+        return;
+      }
+      const idx = enabledPool.findIndex((s) => s.id === selectedServer);
+      const currentSrv = enabledPool[idx] ?? enabledPool[0];
+      const nextSrv = idx >= 0 && idx + 1 < enabledPool.length ? enabledPool[idx + 1] : null;
       clearServerWatchdog();
-      setIsLoadingEpisode(false);
-      setIsPlaying(false);
-      setEmbedError(
-        `${getServerShortName(selectedServer)} failed to play. Please retry or switch server.`
+      if (!nextSrv) {
+        setIsLoadingEpisode(false);
+        setIsPlaying(false);
+        setStreamDebugInfo(resolvedDebug);
+        setEmbedError(
+          debugOverride?.reason ||
+            `${getServerShortName(currentSrv.id)} playback failed. Please retry or switch server.`
+        );
+        showServerNotice(`${getServerShortName(currentSrv.id)} failed.`);
+        return;
+      }
+      const exactTime = videoEl?.currentTime ?? resumeAtSecondsRef.current;
+      showServerNotice(
+        `${getServerShortName(currentSrv.id)} failed, trying ${getServerShortName(nextSrv.id)}...`
       );
-      return;
-    }
-    const enabledPool = getOrderedEnabledServers(preferredServer);
-    if (enabledPool.length === 0) {
-      clearServerWatchdog();
-      setIsLoadingEpisode(false);
-      setIsPlaying(false);
-      return;
-    }
-    const idx = enabledPool.findIndex((s) => s.id === selectedServer);
-    const currentSrv = enabledPool[idx] ?? enabledPool[0];
-    const nextSrv = idx >= 0 && idx + 1 < enabledPool.length ? enabledPool[idx + 1] : null;
-    clearServerWatchdog();
-    if (!nextSrv) {
-      setIsLoadingEpisode(false);
-      setIsPlaying(false);
-      showServerNotice(`${getServerShortName(currentSrv.id)} failed.`);
-      return;
-    }
-    const exactTime = videoRef.current?.currentTime ?? resumeAtSecondsRef.current;
-    showServerNotice(
-      `${getServerShortName(currentSrv.id)} failed, trying ${getServerShortName(nextSrv.id)}...`
-    );
-    void loadPlaybackServer(nextSrv.id, exactTime, shouldPlayOnReadyRef.current);
-  }, [activeStreamUrl, isEmbedStream, preferredServer, selectedServer]);
+      void loadPlaybackServer(nextSrv.id, exactTime, shouldPlayOnReadyRef.current);
+    },
+    [activeStreamUrl, isEmbedStream, preferredServer, selectedServer]
+  );
 
   const handleVideoElementErrorRef = useRef(handleVideoElementError);
   handleVideoElementErrorRef.current = handleVideoElementError;
@@ -2363,8 +2454,16 @@ export function VideoPlayerModal({
         hls.recoverMediaError();
         return;
       }
+      const respCode = data.response?.code;
+      const failedHlsUrl =
+        data.url || data.context?.url || data.frag?.url || activeStreamUrl;
+      const reason = `Stream playback error (${data.details || data.type})`;
       cleanupHls();
-      handleVideoElementErrorRef.current();
+      handleVideoElementErrorRef.current({
+        status: respCode && respCode > 0 ? respCode : data.details || data.type,
+        url: failedHlsUrl,
+        reason,
+      });
     });
 
     return () => {
@@ -2500,7 +2599,9 @@ export function VideoPlayerModal({
   // auto-connecting OpenSubtitles if upstream omitted the requested language or returned zero cues
   useEffect(() => {
     if (isEmbedStream || !activeStreamUrl || !subtitlesOn) {
+      lastLiveCueRef.current = '';
       setParsedSubtitleCues([]);
+      setLiveSubtitleCueText('');
       return;
     }
     const controller = new AbortController();
@@ -2509,7 +2610,8 @@ export function VideoPlayerModal({
 
     const tryLoadSubUrl = async (url: string): Promise<ParsedSubtitleCue[]> => {
       if (!url) return [];
-      const res = await fetch(url, { signal: controller.signal });
+      const resolvedUrl = ensureHttpsOrProxiedStreamUrl(url, 'sub');
+      const res = await fetch(resolvedUrl, { signal: controller.signal });
       if (!res.ok) return [];
       const vttText = await res.text();
       if (!vttText) return [];
@@ -2522,17 +2624,19 @@ export function VideoPlayerModal({
           const primaryCues = await tryLoadSubUrl(activeSubtitleTrackUrl);
           if (controller.signal.aborted) return;
           if (primaryCues.length > 0) {
+            lastLiveCueRef.current = '';
             setParsedSubtitleCues(primaryCues);
             return;
           }
         }
 
         // Primary track missing, non-English, or zero cues — fetch real OpenSubtitles once per episode+language
+        const currentSubList = streamSubtitlesRef.current;
         const alreadyHasOpenSubtitles =
           openSubAttemptKeyRef.current === attemptKey ||
           (activeSubtitleTrackUrl &&
-            streamSubtitles.some(
-              (s) => s.source === 'OpenSubtitles' && s.url === activeSubtitleTrackUrl
+            currentSubList.some(
+              (s) => s.source === 'OpenSubtitles' && ensureHttpsOrProxiedStreamUrl(s.url, 'sub') === activeSubtitleTrackUrl
             ));
 
         if (!alreadyHasOpenSubtitles) {
@@ -2553,7 +2657,9 @@ export function VideoPlayerModal({
           if (harvested.length > 0) {
             const matched =
               pickBestSubtitleTrackForLanguage(harvested, subtitleLanguage || 'English') ||
-              harvested.find((s) => s.url !== activeSubtitleTrackUrl) ||
+              harvested.find(
+                (s) => ensureHttpsOrProxiedStreamUrl(s.url, 'sub') !== activeSubtitleTrackUrl
+              ) ||
               harvested[0];
             if (matched?.url) {
               const fallbackCues = await tryLoadSubUrl(matched.url);
@@ -2561,7 +2667,10 @@ export function VideoPlayerModal({
                 setStreamSubtitles((prev) => {
                   const workingUrls = new Set(harvested.map((h) => h.url));
                   const filteredPrev = prev.filter(
-                    (p) => p.url && p.url !== activeSubtitleTrackUrl && !workingUrls.has(p.url)
+                    (p) =>
+                      p.url &&
+                      ensureHttpsOrProxiedStreamUrl(p.url, 'sub') !== activeSubtitleTrackUrl &&
+                      !workingUrls.has(p.url)
                   );
                   const seen = new Set<string>();
                   const next: StreamSubtitle[] = [];
@@ -2573,15 +2682,18 @@ export function VideoPlayerModal({
                   }
                   return next;
                 });
+                lastLiveCueRef.current = '';
                 setParsedSubtitleCues(fallbackCues);
                 return;
               }
             }
           }
         }
+        lastLiveCueRef.current = '';
         setParsedSubtitleCues([]);
       } catch {
         if (!controller.signal.aborted) {
+          lastLiveCueRef.current = '';
           setParsedSubtitleCues([]);
         }
       }
@@ -2600,7 +2712,6 @@ export function VideoPlayerModal({
     title.englishTitle,
     title.countryOfOrigin,
     episode.number,
-    streamSubtitles,
   ]);
 
   useEffect(() => {
@@ -2611,7 +2722,7 @@ export function VideoPlayerModal({
     setAudioDelay(audioDelaySeconds);
   }, [audioDelaySeconds]);
 
-  // Frame-accurate audio-synced subtitle loop (keeps subtitles within 16ms of active audio frame)
+  // Frame-accurate audio-synced subtitle loop with WebView RAF + 120ms timer + seek listeners
   useEffect(() => {
     const videoEl = videoRef.current;
     const baseTime =
@@ -2620,24 +2731,45 @@ export function VideoPlayerModal({
         : currentSeconds;
     syncLiveSubtitleForTime(baseTime);
 
-    if (isEmbedStream || !isPlaying || !subtitlesOn || parsedSubtitleCues.length === 0 || !videoEl) {
+    if (isEmbedStream || !subtitlesOn || !videoEl) {
       return;
     }
 
-    let rafId = 0;
-    const tick = () => {
-      if (videoRef.current) {
-        const cur = Number.isFinite(videoRef.current.currentTime)
-          ? videoRef.current.currentTime
-          : liveSecondsRef.current;
-        liveSecondsRef.current = cur;
-        syncLiveSubtitleForTime(cur);
-      }
-      rafId = window.requestAnimationFrame(tick);
+    const syncFromVideo = () => {
+      if (!videoRef.current) return;
+      const cur = Number.isFinite(videoRef.current.currentTime)
+        ? videoRef.current.currentTime
+        : liveSecondsRef.current;
+      liveSecondsRef.current = cur;
+      syncLiveSubtitleForTime(cur);
     };
-    rafId = window.requestAnimationFrame(tick);
+
+    videoEl.addEventListener('seeked', syncFromVideo);
+    videoEl.addEventListener('seeking', syncFromVideo);
+    videoEl.addEventListener('loadeddata', syncFromVideo);
+    videoEl.addEventListener('playing', syncFromVideo);
+    videoEl.addEventListener('pause', syncFromVideo);
+
+    let rafId = 0;
+    let intervalId = 0;
+    if (isPlaying) {
+      const tick = () => {
+        syncFromVideo();
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+      // Fallback interval prevents frozen subtitles when Android WebView/tab throttles requestAnimationFrame
+      intervalId = window.setInterval(syncFromVideo, 120);
+    }
+
     return () => {
+      videoEl.removeEventListener('seeked', syncFromVideo);
+      videoEl.removeEventListener('seeking', syncFromVideo);
+      videoEl.removeEventListener('loadeddata', syncFromVideo);
+      videoEl.removeEventListener('playing', syncFromVideo);
+      videoEl.removeEventListener('pause', syncFromVideo);
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (intervalId) window.clearInterval(intervalId);
     };
   }, [
     isEmbedStream,
@@ -2650,8 +2782,8 @@ export function VideoPlayerModal({
     syncLiveSubtitleForTime,
   ]);
 
-  // Keep <track> hidden so BURG styled overlay renders cleanly without browser double-captions,
-  // apply subtitle time delay to native TextTrack cues once loaded, and listen for cuechange + sync volume
+  // Keep <track> disabled when using parsed VTT cues or off (prevents stale native cue sticking),
+  // apply subtitle delay to native TextTrack fallback cues, and sync volume cleanly
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
@@ -2662,7 +2794,13 @@ export function VideoPlayerModal({
       // Ignore volume assignment errors
     }
 
-    if (!videoEl.textTracks || videoEl.textTracks.length === 0) {
+    const useNativeFallback = subtitlesOn && parsedSubtitleCues.length === 0;
+    if (!videoEl.textTracks || videoEl.textTracks.length === 0 || !useNativeFallback) {
+      if (videoEl.textTracks) {
+        for (let tIdx = 0; tIdx < videoEl.textTracks.length; tIdx += 1) {
+          videoEl.textTracks[tIdx].mode = 'disabled';
+        }
+      }
       setNativeTrackCueText('');
       return;
     }
@@ -2673,7 +2811,7 @@ export function VideoPlayerModal({
       const offset = subDelay + appliedAudioDelayRef.current;
       for (let tIdx = 0; tIdx < tracks.length; tIdx += 1) {
         const tr = tracks[tIdx];
-        tr.mode = subtitlesOn ? 'hidden' : 'disabled';
+        tr.mode = 'hidden';
         if (!tr.cues) continue;
         for (let i = 0; i < tr.cues.length; i += 1) {
           const cue = tr.cues[i];
@@ -2689,14 +2827,14 @@ export function VideoPlayerModal({
     };
 
     const handleCueChange = () => {
-      if (!subtitlesOn || !videoEl.textTracks) {
+      if (!subtitlesOn || parsedSubtitleCues.length > 0 || !videoEl.textTracks) {
         setNativeTrackCueText('');
         return;
       }
       const texts: string[] = [];
       for (let tIdx = 0; tIdx < videoEl.textTracks.length; tIdx += 1) {
         const tr = videoEl.textTracks[tIdx];
-        if (!tr.activeCues || tr.activeCues.length === 0) continue;
+        if (tr.mode === 'disabled' || !tr.activeCues || tr.activeCues.length === 0) continue;
         for (let i = 0; i < tr.activeCues.length; i += 1) {
           const cue = tr.activeCues[i] as VTTCue;
           if (cue?.text) texts.push(cue.text);
@@ -2721,7 +2859,7 @@ export function VideoPlayerModal({
     };
     const onAddTrack = (ev: TrackEvent) => {
       if (ev.track) {
-        ev.track.mode = subtitlesOn ? 'hidden' : 'disabled';
+        ev.track.mode = subtitlesOn && parsedSubtitleCues.length === 0 ? 'hidden' : 'disabled';
         ev.track.addEventListener('cuechange', handleCueChange);
         attachedTracks.push(ev.track);
       }
@@ -2737,7 +2875,15 @@ export function VideoPlayerModal({
         tr.removeEventListener('cuechange', handleCueChange);
       }
     };
-  }, [subtitlesOn, activeSubtitleTrackUrl, videoReady, volumeLevel, subDelay, audioDelay]);
+  }, [
+    subtitlesOn,
+    parsedSubtitleCues.length,
+    activeSubtitleTrackUrl,
+    videoReady,
+    volumeLevel,
+    subDelay,
+    audioDelay,
+  ]);
 
   // Web Audio DynamicsCompressorNode + DelayNode for Volume Normalization & Audio/Video Sync Delay
   useEffect(() => {
@@ -5577,6 +5723,7 @@ export function VideoPlayerModal({
                       clearServerWatchdog();
                       clearEmbedLoadTimers();
                       setIsLoadingEpisode(false);
+                      setStreamDebugInfo({ status: 'IFRAME_LOAD_ERROR', url: activeStreamUrl });
                       setEmbedError('Playback stream failed to load. Please retry.');
                     }}
                     className={`relative z-[30] block w-full border-0 bg-[#000000] ${
@@ -5606,6 +5753,7 @@ export function VideoPlayerModal({
                       clearServerWatchdog();
                       clearEmbedLoadTimers();
                       setIsLoadingEpisode(false);
+                      setStreamDebugInfo({ status: 'IFRAME_LOAD_ERROR', url: activeStreamUrl });
                       setEmbedError('Playback stream failed to load. Try another stream.');
                     }}
                     className={`relative z-[30] block w-full border-0 bg-[#000000] ${
@@ -5665,7 +5813,7 @@ export function VideoPlayerModal({
                 onProgress={handleVideoProgress}
                 onTimeUpdate={handleVideoTimeUpdate}
                 onEnded={handleVideoEnded}
-                onError={handleVideoElementError}
+                onError={() => handleVideoElementError()}
                 className={`relative z-[1] w-full h-full transition-transform duration-200 ${
                   screenSize === 'Zoom'
                     ? 'object-cover'
@@ -5884,9 +6032,25 @@ export function VideoPlayerModal({
                   <p className="text-[11px] font-bold tracking-tight text-zinc-400">
                     BURG<span className="text-[#f47521]">.</span> · Stream Unavailable
                   </p>
-                  <p className="text-xs sm:text-sm font-medium text-rose-300 max-w-[320px] leading-relaxed">
+                  <p className="text-xs sm:text-sm font-medium text-rose-300 max-w-[340px] leading-relaxed">
                     {embedError}
                   </p>
+                  {(streamDebugInfo?.status !== undefined || streamDebugInfo?.url) && (
+                    <div className="w-full max-w-[360px] rounded-lg bg-black/75 border border-white/10 px-3 py-2 text-left text-[11px] font-mono text-zinc-300 space-y-1 break-all">
+                      {streamDebugInfo.status !== undefined && streamDebugInfo.status !== '' && (
+                        <p>
+                          <span className="text-zinc-500">HTTP Status:</span>{' '}
+                          <span className="text-amber-300">{String(streamDebugInfo.status)}</span>
+                        </p>
+                      )}
+                      {streamDebugInfo.url && (
+                        <p className="line-clamp-3">
+                          <span className="text-zinc-500">Failed URL:</span>{' '}
+                          <span className="text-zinc-200">{streamDebugInfo.url}</span>
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                     <button
                       type="button"

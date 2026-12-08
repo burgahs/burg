@@ -71,6 +71,7 @@ import {
   setSelectedServerId,
   syncAdminServersFromCloud,
 } from '@/src/services/servers.js';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 import {
   ANILIST_TOKEN_STORAGE_KEY,
   AniListAuthError,
@@ -2494,7 +2495,7 @@ export default function App() {
 
   const handleDisconnectAniList = useCallback(() => {
     const prevId = aniListAccount?.id;
-    fetch('/api/auth/anilist/logout', { method: 'POST' }).catch(() => {});
+    fetch(resolveApiUrl('/api/auth/anilist/logout'), { method: 'POST' }).catch(() => {});
     setAniListAccount(null);
     setAniListEntries([]);
     try {
@@ -3956,7 +3957,7 @@ export default function App() {
     tvPairHandledRef.current = code;
 
     let cancelled = false;
-    fetch(`/api/tv-link/${encodeURIComponent(code)}`)
+    fetch(resolveApiUrl(`/api/tv-link/${encodeURIComponent(code)}`))
       .then((res) => res.json().then((body) => ({ ok: res.ok, body })))
       .then(({ ok, body }) => {
         if (cancelled) return;
@@ -4761,9 +4762,7 @@ export default function App() {
                       ? homeSearchQuery.trim().length > 0
                         ? `Searching AniList, MAL, Kitsu & Jikan for "${homeSearchQuery.trim()}"...`
                         : `Loading ${selectedGenre} anime...`
-                      : `${filteredHomeItems.length} ${
-                          selectedGenre !== 'All' ? `${selectedGenre} ` : ''
-                        }${filteredHomeItems.length === 1 ? 'title' : 'titles'} found${
+                      : `${selectedGenre !== 'All' ? `${selectedGenre} anime` : 'Matching anime'}${
                           isWorldwideResult && homeSearchQuery.trim().length > 0 ? ' · Multi-Source' : ''
                         }`}
                 </p>

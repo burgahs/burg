@@ -1,5 +1,6 @@
 import { mapAniListMedia, type AniListMediaRaw } from '@/src/services/anilist';
 import type { MediaTitle } from '@/src/types';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 export interface MoodSearchRecommendation {
   title: MediaTitle;
@@ -118,7 +119,7 @@ export async function searchAnimeByMood(
   }
 
   const res = await fetchWithTimeout(
-    '/api/ai/mood-search',
+    resolveApiUrl('/api/ai/mood-search'),
     {
       method: 'POST',
       headers: {
@@ -203,7 +204,7 @@ export async function fetchPreviouslyOnRecap(
   }
 
   const res = await fetchWithTimeout(
-    '/api/recap',
+    resolveApiUrl('/api/recap'),
     {
       method: 'POST',
       headers: {
@@ -305,7 +306,7 @@ export async function sendEpisodeChatMessage(
   signal?: AbortSignal
 ): Promise<string> {
   const res = await fetchWithTimeout(
-    '/api/ai/episode-chat',
+    resolveApiUrl('/api/ai/episode-chat'),
     {
       method: 'POST',
       headers: {

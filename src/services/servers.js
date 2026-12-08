@@ -1,7 +1,7 @@
 /**
  * @typedef {string} ServerId
  * @typedef {'Fast' | 'Standard'} ServerTag
- * @typedef {{ id: ServerId; name: string; link?: string; videoUrl?: string; hindiUrl?: string; hasHindiDub?: boolean; isCustom?: boolean; enabled: boolean; tag: ServerTag; fast: boolean; hd: boolean; languages: ('Sub' | 'Dub' | 'Hindi')[] }} ServerConfig
+ * @typedef {{ id: ServerId; name: string; url?: string; watchRoute?: string; probeRoute?: string; audioRoute?: string; link?: string; videoUrl?: string; hindiUrl?: string; hasHindiDub?: boolean; isCustom?: boolean; enabled: boolean; tag: ServerTag; fast: boolean; hd: boolean; languages: ('Sub' | 'Dub' | 'Hindi')[] }} ServerConfig
  * @typedef {'Automatic' | 'Manual'} ServerPriorityMode
  * @typedef {'All languages' | 'Sub only' | 'Dub only'} PreferredServerLanguages
  * @typedef {'automatic' | 'none' | 'google' | 'cloudflare' | 'cloudflare-security' | 'adguard' | 'quad9' | 'dns-sb'} DohProviderId
@@ -17,6 +17,11 @@ import {
   isCurrentUserDeveloperAdmin,
   saveDeveloperServerToCloud,
 } from '@/src/firebase';
+import {
+  ensureHttpsOrProxiedStreamUrl,
+  resolveApiUrl,
+  upgradeInsecureAppUrl,
+} from '@/src/utils/apiUrl';
 import { isEmbedVideoUrl } from '@/src/utils/videoControl';
 
 export const SERVER_SETTINGS_EVENT = 'burg-server-settings-changed';
@@ -172,7 +177,7 @@ export function getServerRouteSlug(serverId) {
  */
 export function getServerWatchEndpoint(serverId) {
   const slug = getServerRouteSlug(serverId);
-  return slug ? `/api/watch/${slug}` : '/api/watch';
+  return resolveApiUrl(slug ? `/api/watch/${slug}` : '/api/watch');
 }
 
 /**
@@ -181,7 +186,7 @@ export function getServerWatchEndpoint(serverId) {
  */
 export function getServerProbeEndpoint(serverId) {
   const slug = getServerRouteSlug(serverId);
-  return slug ? `/api/stream/probe/${slug}` : '/api/stream/probe';
+  return resolveApiUrl(slug ? `/api/stream/probe/${slug}` : '/api/stream/probe');
 }
 
 /**
@@ -190,7 +195,7 @@ export function getServerProbeEndpoint(serverId) {
  */
 export function getServerAudioEndpoint(serverId) {
   const slug = getServerRouteSlug(serverId);
-  return slug ? `/api/watch/audio-availability/${slug}` : '/api/watch/audio-availability';
+  return resolveApiUrl(slug ? `/api/watch/audio-availability/${slug}` : '/api/watch/audio-availability');
 }
 
 const LEGACY_KEYS = {
@@ -1320,9 +1325,13 @@ function normalizeStreamPayload(data, targetId, doh) {
     const rawQ = String(item.quality ?? '1080p');
     const quality =
       rawQ === '720p' || rawQ === '480p' || rawQ === '360p' ? rawQ : '1080p';
+    const normalizedSourceUrl = isEmbedVideoUrl(item.url)
+      ? resolveApiUrl(upgradeInsecureAppUrl(item.url))
+      : ensureHttpsOrProxiedStreamUrl(item.url, 'auto');
+    if (!normalizedSourceUrl) continue;
     sources.push({
       quality,
-      url: item.url,
+      url: normalizedSourceUrl,
       ...(typeof item.lang === 'string' ? { lang: item.lang } : {}),
       ...(typeof item.audio === 'string' ? { audio: item.audio } : {}),
       ...(typeof item.label === 'string' ? { label: item.label } : {}),
@@ -1340,7 +1349,12 @@ function normalizeStreamPayload(data, targetId, doh) {
           : '';
 
   if (sources.length === 0 && singleVideoUrl) {
-    sources.push({ quality: '1080p', url: singleVideoUrl });
+    const normalizedSingleUrl = isEmbedVideoUrl(singleVideoUrl)
+      ? resolveApiUrl(upgradeInsecureAppUrl(singleVideoUrl))
+      : ensureHttpsOrProxiedStreamUrl(singleVideoUrl, 'auto');
+    if (normalizedSingleUrl) {
+      sources.push({ quality: '1080p', url: normalizedSingleUrl });
+    }
   }
 
   if (sources.length === 0) {
@@ -1372,7 +1386,7 @@ function normalizeStreamPayload(data, targetId, doh) {
               : 'BURG';
           return {
             lang: String(s.lang || s.label || s.language || 'English'),
-            url: String(s.url),
+            url: ensureHttpsOrProxiedStreamUrl(String(s.url), 'sub'),
             ...(cleanSource ? { source: cleanSource } : {}),
           };
         })
@@ -1827,7 +1841,7 @@ export async function getSharedSubtitles(animeId, episodeNumber, hints = {}, sig
     if (hints.openSubtitlesOnly) params.set('openSubtitlesOnly', '1');
 
     if (resolvedId || hints.title || hints.englishTitle) {
-      const res = await fetch(`/api/subtitles/shared?${params.toString()}`, {
+      const res = await fetch(resolveApiUrl(`/api/subtitles/shared?${params.toString()}`), {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal,
@@ -1835,7 +1849,10 @@ export async function getSharedSubtitles(animeId, episodeNumber, hints = {}, sig
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.subtitles) && data.subtitles.length > 0) {
-          return data.subtitles;
+          return data.subtitles.map((sub) => ({
+            ...sub,
+            url: ensureHttpsOrProxiedStreamUrl(String(sub?.url || ''), 'sub'),
+          }));
         }
       }
     }
@@ -1846,14 +1863,19 @@ export async function getSharedSubtitles(animeId, episodeNumber, hints = {}, sig
       q: qTitle,
       episode: String(ep),
     });
-    const osRes = await fetch(`/api/opensubtitles/search?${osParams.toString()}`, {
+    const osRes = await fetch(resolveApiUrl(`/api/opensubtitles/search?${osParams.toString()}`), {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal,
     });
     if (!osRes.ok) return [];
     const osData = await osRes.json();
-    return Array.isArray(osData?.subtitles) ? osData.subtitles : [];
+    return Array.isArray(osData?.subtitles)
+      ? osData.subtitles.map((sub) => ({
+          ...sub,
+          url: ensureHttpsOrProxiedStreamUrl(String(sub?.url || ''), 'sub'),
+        }))
+      : [];
   } catch {
     return [];
   }
@@ -1936,6 +1958,11 @@ export async function getEpisodeVideo(
   const isAnimeEmbedRouteServer = routeSlug === 'animeembed';
   const isAniembedSeRouteServer = routeSlug === 'aniembedse';
 
+  /** @type {Error | null} */
+  let lastWatchError = null;
+  let lastWatchHttpStatus = null;
+  let lastWatchFailedUrl = '';
+
   if (
     rawDirectUrl &&
     ((!isBuiltInPresetServer &&
@@ -1947,7 +1974,7 @@ export async function getEpisodeVideo(
       apiBase)
   ) {
     const resolvedUrl = resolveCustomEmbedUrl(
-      rawDirectUrl,
+      upgradeInsecureAppUrl(rawDirectUrl),
       serverRecord,
       animeId,
       episodeNumber,
@@ -1958,7 +1985,7 @@ export async function getEpisodeVideo(
     return {
       server: serverRecord.id,
       dohProvider: doh,
-      sources: [{ quality: mappedQuality, url: resolvedUrl }],
+      sources: [{ quality: mappedQuality, url: resolveApiUrl(resolvedUrl) }],
       subtitles: [],
     };
   }
@@ -2027,15 +2054,15 @@ export async function getEpisodeVideo(
     }
 
     let strictRejectError = null;
-    let lastWatchError = null;
-    try {
-      const watchEndpoint = getServerWatchEndpoint(watchServerKey);
-      const nativeWatchUrl = `${watchEndpoint}?animeId=${encodeURIComponent(
-        resolvedAniListId
-      )}&episode=${encodeURIComponent(String(episodeNumber))}&server=${encodeURIComponent(
-        watchServerKey
-      )}${dohParam}${settingsParams}`;
+    const watchEndpoint = getServerWatchEndpoint(watchServerKey);
+    const nativeWatchUrl = `${watchEndpoint}?animeId=${encodeURIComponent(
+      resolvedAniListId
+    )}&episode=${encodeURIComponent(String(episodeNumber))}&server=${encodeURIComponent(
+      watchServerKey
+    )}${dohParam}${settingsParams}`;
+    lastWatchFailedUrl = nativeWatchUrl;
 
+    try {
       let pending = inflightEpisodeStream.get(cacheKey);
       if (!pending) {
         pending = (async () => {
@@ -2054,16 +2081,26 @@ export async function getEpisodeVideo(
             });
             const contentType = (nativeRes.headers.get('content-type') || '').toLowerCase();
             if (!nativeRes.ok) {
-              const errBody = contentType.includes('json')
-                ? await nativeRes.json().catch(() => null)
-                : null;
+              let errBody = null;
+              let rawText = '';
+              if (contentType.includes('json')) {
+                errBody = await nativeRes.json().catch(() => null);
+              } else {
+                rawText = await nativeRes.text().catch(() => '');
+              }
               const isStaticNoBackend = nativeRes.status === 404 && !contentType.includes('json');
               const msg =
                 errBody?.error ||
                 (isStaticNoBackend
                   ? 'Streaming API backend unreachable on static host'
-                  : `HTTP ${nativeRes.status}`);
+                  : rawText
+                    ? `HTTP ${nativeRes.status}: ${rawText.slice(0, 140).trim()}`
+                    : `HTTP ${nativeRes.status}`);
               const err = new Error(msg);
+              /** @type {any} */ (err).httpStatus = nativeRes.status;
+              /** @type {any} */ (err).status = nativeRes.status;
+              /** @type {any} */ (err).failedUrl = nativeWatchUrl;
+              /** @type {any} */ (err).url = nativeWatchUrl;
               if (nativeRes.status === 422) {
                 /** @type {any} */ (err).isStrictReject = true;
               }
@@ -2075,6 +2112,8 @@ export async function getEpisodeVideo(
             }
             if (!contentType.includes('json')) {
               const err = new Error('Streaming API returned non-JSON response');
+              /** @type {any} */ (err).httpStatus = nativeRes.status;
+              /** @type {any} */ (err).failedUrl = nativeWatchUrl;
               /** @type {any} */ (err).isStaticNoBackend = true;
               recordClientServerHealth(targetId, false, Date.now() - startedAt);
               throw err;
@@ -2088,10 +2127,14 @@ export async function getEpisodeVideo(
             });
             return normalized;
           } catch (err) {
-            if (!/** @type {any} */ (err)?.isStrictReject) {
+            const wrapped = err instanceof Error ? err : new Error(String(err || 'Stream fetch failed'));
+            if (!/** @type {any} */ (wrapped).failedUrl) {
+              /** @type {any} */ (wrapped).failedUrl = nativeWatchUrl;
+            }
+            if (!/** @type {any} */ (wrapped)?.isStrictReject) {
               recordClientServerHealth(targetId, false, Date.now() - startedAt);
             }
-            throw err;
+            throw wrapped;
           } finally {
             if (timeoutId !== null && typeof window !== 'undefined') {
               window.clearTimeout(timeoutId);
@@ -2126,8 +2169,17 @@ export async function getEpisodeVideo(
       if (/** @type {any} */ (err)?.isStrictReject) {
         strictRejectError = err;
       }
-      lastWatchError = err instanceof Error ? err : new Error(String(err));
-      // Fall back cleanly on non-strict failure
+      const errObj = err instanceof Error ? err : new Error(String(err || 'Stream request failed'));
+      if (/** @type {any} */ (errObj).httpStatus) {
+        lastWatchHttpStatus = /** @type {any} */ (errObj).httpStatus;
+      }
+      if (/** @type {any} */ (errObj).failedUrl) {
+        lastWatchFailedUrl = /** @type {any} */ (errObj).failedUrl;
+      } else {
+        /** @type {any} */ (errObj).failedUrl = nativeWatchUrl;
+      }
+      lastWatchError = errObj;
+      // Preserve real error & metadata for caller below
     }
 
     if (strictRejectError) {
@@ -2155,19 +2207,26 @@ export async function getEpisodeVideo(
       return {
         server: serverRecord.id,
         dohProvider: doh,
-        sources: [{ quality: mappedQuality, url: fallbackEmbedUrl }],
+        sources: [{ quality: mappedQuality, url: resolveApiUrl(fallbackEmbedUrl) }],
         subtitles: [],
       };
     }
   }
 
   if (!resolvedApiBase) {
-    throw (
-      lastWatchError ||
-      new Error(
-        `${serverRecord.name || targetId} stream is unavailable for Episode ${episodeNumber}. Please retry or switch server.`
-      )
+    if (lastWatchError) {
+      throw lastWatchError;
+    }
+    const fallbackErr = new Error(
+      `${serverRecord.name || targetId} stream is unavailable for Episode ${episodeNumber}. Please retry or switch server.`
     );
+    if (lastWatchHttpStatus) {
+      /** @type {any} */ (fallbackErr).httpStatus = lastWatchHttpStatus;
+    }
+    if (lastWatchFailedUrl) {
+      /** @type {any} */ (fallbackErr).failedUrl = lastWatchFailedUrl;
+    }
+    throw fallbackErr;
   }
 
   const epParam = episodeId ? String(episodeId) : String(episodeNumber);
@@ -2180,6 +2239,10 @@ export async function getEpisodeVideo(
     method: 'GET',
     headers: { Accept: 'application/json' },
     signal,
+  }).catch((networkErr) => {
+    const wrapped = networkErr instanceof Error ? networkErr : new Error(String(networkErr));
+    /** @type {any} */ (wrapped).failedUrl = watchUrl;
+    throw wrapped;
   });
 
   if (watchRes.ok) {
@@ -2187,9 +2250,9 @@ export async function getEpisodeVideo(
     return normalizeStreamPayload(watchJson, targetId, doh);
   }
 
-  // Fallback to `${apiBase}/stream` if `/watch` isn't implemented on custom API
+  // Fallback to `${resolvedApiBase}/stream` if `/watch` isn't implemented on custom API
   if (watchRes.status === 404) {
-    const altUrl = `${apiBase}/stream?animeId=${encodeURIComponent(
+    const altUrl = `${resolvedApiBase}/stream?animeId=${encodeURIComponent(
       String(animeId)
     )}&episode=${encodeURIComponent(String(episodeNumber))}&server=${encodeURIComponent(
       targetId
@@ -2198,14 +2261,28 @@ export async function getEpisodeVideo(
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal,
+    }).catch((networkErr) => {
+      const wrapped = networkErr instanceof Error ? networkErr : new Error(String(networkErr));
+      /** @type {any} */ (wrapped).failedUrl = altUrl;
+      throw wrapped;
     });
     if (!altRes.ok) {
-      throw new Error(`API returned HTTP ${altRes.status}`);
+      const altErrJson = await altRes.json().catch(() => null);
+      const err = new Error(altErrJson?.error || `API returned HTTP ${altRes.status}`);
+      /** @type {any} */ (err).httpStatus = altRes.status;
+      /** @type {any} */ (err).status = altRes.status;
+      /** @type {any} */ (err).failedUrl = altUrl;
+      throw err;
     }
     return normalizeStreamPayload(await altRes.json(), targetId, doh);
   }
 
-  throw new Error(`API returned HTTP ${watchRes.status}`);
+  const watchErrJson = await watchRes.json().catch(() => null);
+  const err = new Error(watchErrJson?.error || `API returned HTTP ${watchRes.status}`);
+  /** @type {any} */ (err).httpStatus = watchRes.status;
+  /** @type {any} */ (err).status = watchRes.status;
+  /** @type {any} */ (err).failedUrl = watchUrl;
+  throw err;
 }
 
 /** @type {Map<string, { expiresAt: number; data: EpisodeStreamResponse }>} */

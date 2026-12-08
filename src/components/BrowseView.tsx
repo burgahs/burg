@@ -78,7 +78,7 @@ function matchesBrowseGenre(genres: string[], selectedGenre: string): boolean {
   });
 }
 
-const ITEMS_PER_PAGE = 24;
+const ITEMS_PER_PAGE = 8;
 
 interface BrowseViewProps {
   catalog: MediaTitle[];
@@ -151,7 +151,7 @@ export function BrowseView({
     return () => controller.abort();
   }, [selectedGenre, categoryFilter, activeLayer, liveEpisodes]);
 
-  // Fetch genuine paginated page from AniList GraphQL
+  // Fetch genuine paginated page from AniList GraphQL (8 items per page, strictly non-overlapping)
   const resolvedQueryLayer: AniListBrowseLayer =
     activeLayer === 'overview' ? 'popular' : activeLayer;
 
@@ -159,6 +159,7 @@ export function BrowseView({
     pageAbortRef.current?.abort();
     const controller = new AbortController();
     pageAbortRef.current = controller;
+    setPagedResult(null);
     setIsLoadingPage(true);
 
     fetchAniListBrowsePage({
@@ -186,7 +187,7 @@ export function BrowseView({
     return () => controller.abort();
   }, [currentPage, selectedGenre, categoryFilter, resolvedQueryLayer, liveEpisodes]);
 
-  // Local fallback catalog filtered cleanly when network or initial load is still in flight
+  // Local fallback catalog filtered cleanly when network is unavailable
   const localMatchedPool = useMemo(() => {
     const matched = catalog.filter((item) => {
       if (categoryFilter !== 'All' && item.category !== categoryFilter) return false;
@@ -219,11 +220,11 @@ export function BrowseView({
     return deduplicateMediaTitles(
       [...liveSeries, ...localMatchedPool.filter((m) => m.category === 'Series')],
       true
-    ).slice(0, 15);
+    ).slice(0, 12);
   }, [categoryFilter, liveEpisodes, localMatchedPool, selectedGenre]);
 
   const fallbackRecentlyAdded = useMemo(
-    () => [...localMatchedPool].sort((a, b) => (b.year || 0) - (a.year || 0)).slice(0, 15),
+    () => [...localMatchedPool].sort((a, b) => (b.year || 0) - (a.year || 0)).slice(0, 12),
     [localMatchedPool]
   );
 
@@ -231,7 +232,7 @@ export function BrowseView({
     () =>
       [...localMatchedPool]
         .sort((a, b) => (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0))
-        .slice(0, 15),
+        .slice(0, 12),
     [localMatchedPool]
   );
 
@@ -242,24 +243,31 @@ export function BrowseView({
       ? showcase.recentlyAdded
       : fallbackRecentlyAdded;
   const layerTrending =
-    showcase && showcase.trending.length > 0 ? showcase.trending : localMatchedPool.slice(0, 15);
+    showcase && showcase.trending.length > 0 ? showcase.trending : localMatchedPool.slice(0, 12);
   const layerTopRated =
     showcase && showcase.topRated.length > 0 ? showcase.topRated : fallbackTopRated;
 
   const fallbackTotalPages = Math.max(1, Math.ceil(localMatchedPool.length / ITEMS_PER_PAGE));
+
+  // Strictly match current page so Page 1 items never bleed onto Page 2 while loading
+  const hasMatchingPagedResult = Boolean(pagedResult && pagedResult.currentPage === currentPage);
   const displayItems = useMemo(() => {
-    if (pagedResult && pagedResult.items.length > 0) {
-      return pagedResult.items;
+    if (hasMatchingPagedResult && pagedResult && pagedResult.items.length > 0) {
+      return pagedResult.items.slice(0, ITEMS_PER_PAGE);
+    }
+    if (isLoadingPage) {
+      return [];
     }
     const startIdx = (currentPage - 1) * ITEMS_PER_PAGE;
     return localMatchedPool.slice(startIdx, startIdx + ITEMS_PER_PAGE);
-  }, [pagedResult, localMatchedPool, currentPage]);
+  }, [hasMatchingPagedResult, pagedResult, isLoadingPage, localMatchedPool, currentPage]);
 
-  const effectiveLastPage = pagedResult ? pagedResult.lastPage : fallbackTotalPages;
-  const effectiveHasNext = pagedResult
-    ? pagedResult.hasNextPage
-    : currentPage < fallbackTotalPages;
-  const effectiveTotalCount = pagedResult?.total ?? localMatchedPool.length;
+  const effectiveLastPage =
+    hasMatchingPagedResult && pagedResult ? pagedResult.lastPage : fallbackTotalPages;
+  const effectiveHasNext =
+    hasMatchingPagedResult && pagedResult
+      ? pagedResult.hasNextPage
+      : currentPage < fallbackTotalPages;
 
   const layerTabs: { id: BrowseViewMode; label: string }[] = [
     { id: 'overview', label: 'All Layers' },
@@ -309,12 +317,10 @@ export function BrowseView({
             <h1 className="font-display text-xl md:text-2xl font-bold tracking-tight text-white">
               Browse Anime
             </h1>
-            <p className="text-xs sm:text-sm text-zinc-400 tabular-nums">
+            <p className="text-xs sm:text-sm text-zinc-400">
               {selectedGenre === 'All'
-                ? `${BROWSE_GENRES.length - 1} genres · ${effectiveTotalCount.toLocaleString()} AniList titles`
-                : `${selectedGenre} · ${effectiveTotalCount.toLocaleString()} AniList ${
-                    effectiveTotalCount === 1 ? 'title' : 'titles'
-                  }`}
+                ? 'Explore anime by genre, layer, and page'
+                : `${selectedGenre} · AniList layers`}
             </p>
           </div>
         </div>
@@ -461,7 +467,7 @@ export function BrowseView({
         })}
       </div>
 
-      {/* Layered Overview Shelves (Page 1 only so page 2+ stays focused on paginated grid) */}
+      {/* Layered Overview Shelves (Page 1 only) */}
       {activeLayer === 'overview' && currentPage === 1 && (
         <div className="space-y-6">
           {isLoadingShowcase && !showcase && localMatchedPool.length === 0 ? (
@@ -527,7 +533,7 @@ export function BrowseView({
         </div>
       )}
 
-      {/* Paginated AniList Directory */}
+      {/* Paginated AniList Directory (Strictly 8 anime per page) */}
       <section ref={gridAnchorRef} aria-label="Paginated anime catalog" className="space-y-4 scroll-mt-20">
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex items-baseline gap-2.5 min-w-0">
@@ -536,21 +542,21 @@ export function BrowseView({
               {selectedGenre !== 'All' ? ` · ${selectedGenre}` : ''}
             </h2>
             <span className="text-xs font-medium text-zinc-400 tabular-nums shrink-0">
-              Page {currentPage} of {effectiveLastPage.toLocaleString()}
+              Page {currentPage}
             </span>
           </div>
 
           {isLoadingPage && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#f47521]">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span>Loading AniList page...</span>
+              <span>Loading page {currentPage}...</span>
             </span>
           )}
         </div>
 
-        {isLoadingPage && displayItems.length === 0 ? (
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 md:gap-4">
-            {Array.from({ length: 12 }).map((_, idx) => (
+        {isLoadingPage ? (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:gap-4">
+            {Array.from({ length: ITEMS_PER_PAGE }).map((_, idx) => (
               <div key={idx} className="space-y-2 animate-pulse">
                 <div className="aspect-[2/3] rounded-xl bg-[#141519] border border-zinc-800/60" />
                 <div className="h-3.5 w-3/4 rounded bg-[#18191e]" />
@@ -561,7 +567,7 @@ export function BrowseView({
         ) : displayItems.length === 0 ? (
           <div className="bg-[#141519] border border-zinc-800/80 rounded-2xl p-10 text-center space-y-3">
             <p className="text-base font-semibold text-white">
-              No {categoryFilter !== 'All' ? `${categoryFilter.toLowerCase()} ` : ''}titles found in{' '}
+              No {categoryFilter !== 'All' ? `${categoryFilter.toLowerCase()} ` : ''}anime found in{' '}
               {selectedGenre === 'All' ? activeLayerTitle : selectedGenre}
             </p>
             <button
@@ -578,7 +584,7 @@ export function BrowseView({
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 md:gap-4 grid-optimize">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:gap-4 grid-optimize">
               {displayItems.map((item) => (
                 <AnimeCard key={item.id} item={item} onSelect={onSelectTitle} />
               ))}
@@ -589,7 +595,6 @@ export function BrowseView({
               lastPage={effectiveLastPage}
               hasNextPage={effectiveHasNext}
               isLoading={isLoadingPage}
-              totalLabel={`${effectiveTotalCount.toLocaleString()} titles`}
               onPageChange={handlePageChange}
             />
           </>

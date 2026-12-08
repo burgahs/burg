@@ -3,6 +3,9 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
+    "api/proxy.ts": {
+      "maxDuration": 30
+    },
     "api/[...path].ts": {
       "maxDuration": 30,
       "includeFiles": "{anivexa-api/**,src/server/**}"

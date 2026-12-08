@@ -4,6 +4,7 @@ import {
   saveAppUpdateConfigToCloud,
   type AppUpdateCloudConfig,
 } from '@/src/firebase';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 
 export const CURRENT_APP_VERSION = '2.4.1';
 export const CURRENT_VERSION_CODE = 241;
@@ -73,18 +74,18 @@ export function compareSemver(a: string, b: string): number {
 
 export function sanitizeUpdateDownloadUrl(raw: string): string {
   const trimmed = String(raw || '').trim().slice(0, 500);
-  if (!trimmed) return '/api/download/apk';
+  if (!trimmed) return resolveApiUrl('/api/download/apk');
   if (trimmed === '/api/download/apk' || trimmed.startsWith('/api/download/')) {
-    return trimmed;
+    return resolveApiUrl(trimmed);
   }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:') {
       return parsed.href;
     }
-    return '/api/download/apk';
+    return resolveApiUrl('/api/download/apk');
   } catch {
-    return '/api/download/apk';
+    return resolveApiUrl('/api/download/apk');
   }
 }
 
@@ -244,7 +245,7 @@ async function fetchServerUpdateMetadata(): Promise<ServerUpdateFetchOutcome> {
   const timeoutId = window.setTimeout(() => controller.abort(), 10000);
 
   try {
-    const res = await fetch('/api/app-update', {
+    const res = await fetch(resolveApiUrl('/api/app-update'), {
       cache: 'no-store',
       signal: controller.signal,
     });
@@ -384,7 +385,7 @@ export async function checkForAppUpdates(options?: {
       isSkipped: false,
       updateSource: 'up-to-date',
       releaseNotes: DEFAULT_APP_UPDATE_CONFIG.releaseNotes,
-      downloadUrl: '/api/download/apk',
+      downloadUrl: resolveApiUrl('/api/download/apk'),
       apkSizeBytes: null,
       sha256: null,
       minAndroid: '7.0 (API 24)',
@@ -426,7 +427,7 @@ export async function checkForAppUpdates(options?: {
   let latestVersion = CURRENT_APP_VERSION;
   let latestVersionCode = CURRENT_VERSION_CODE;
   let releaseNotes = DEFAULT_APP_UPDATE_CONFIG.releaseNotes;
-  let downloadUrl = '/api/download/apk';
+  let downloadUrl = resolveApiUrl('/api/download/apk');
   let apkSizeBytes: number | null = null;
   let sha256: string | null = null;
   let minAndroid = '7.0 (API 24)';

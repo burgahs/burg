@@ -3,6 +3,7 @@ import {
   isCurrentUserDeveloperAdmin,
   saveAdsControlConfigToCloud,
 } from '@/src/firebase';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 import { isApkAppEnvironment } from '@/src/utils/platform';
 
 export type AdPlacement = 'home' | 'player' | 'search';
@@ -211,7 +212,7 @@ export function buildAdsterraBannerFrameUrl(config: AdsControlConfig): string {
     w: String(w),
     h: String(h),
   });
-  return `/api/ads/adsterra-frame?${params.toString()}`;
+  return resolveApiUrl(`/api/ads/adsterra-frame?${params.toString()}`);
 }
 
 export function hasAdsterraBannerConfig(config: AdsControlConfig): boolean {

@@ -56,7 +56,7 @@ function inferSeeAllConfig(sectionTitle: string): {
   return { defaultLayer: 'overview', genre: 'All' };
 }
 
-const ITEMS_PER_PAGE = 24;
+const ITEMS_PER_PAGE = 8;
 
 export function SeeAllModal({
   title,
@@ -151,9 +151,10 @@ export function SeeAllModal({
     return () => controller.abort();
   }, [activeLayer, activeGenre, formatFilter, liveEpisodes]);
 
-  // Fetch multi-page AniList results
+  // Fetch multi-page AniList results (strictly 8 anime per page, zero cross-page overlap)
   useEffect(() => {
     const controller = new AbortController();
+    setPagedResult(null);
     setIsLoadingPage(true);
 
     fetchAniListBrowsePage({
@@ -206,44 +207,29 @@ export function SeeAllModal({
     return combined;
   }, [items, catalog, formatFilter, activeGenre, resolvedPageLayer]);
 
-  // Fast instant items on Page 1 while AniList page settles
+  const hasMatchingPagedResult = Boolean(pagedResult && pagedResult.currentPage === currentPage);
+
+  // Strictly match current page so Page 1 items never appear on Page 2
   const displayItems = useMemo(() => {
-    if (pagedResult && pagedResult.items.length > 0) {
-      if (
-        currentPage === 1 &&
-        activeLayer === initialConfig.defaultLayer &&
-        items.length > 0
-      ) {
-        const filteredSeed = items.filter(
-          (m) => formatFilter === 'All' || m.category === formatFilter
-        );
-        return deduplicateMediaTitles([...filteredSeed.slice(0, 12), ...pagedResult.items], false).slice(
-          0,
-          ITEMS_PER_PAGE
-        );
-      }
-      return pagedResult.items;
+    if (hasMatchingPagedResult && pagedResult && pagedResult.items.length > 0) {
+      return pagedResult.items.slice(0, ITEMS_PER_PAGE);
     }
 
-    if (currentPage === 1 && activeLayer === initialConfig.defaultLayer && items.length > 0) {
-      const filteredSeed = items.filter(
-        (m) => formatFilter === 'All' || m.category === formatFilter
-      );
-      if (filteredSeed.length > 0) {
-        return filteredSeed.slice(0, ITEMS_PER_PAGE);
-      }
+    if (isLoadingPage) {
+      return [];
     }
 
     const startIdx = (currentPage - 1) * ITEMS_PER_PAGE;
     return localPool.slice(startIdx, startIdx + ITEMS_PER_PAGE);
-  }, [pagedResult, currentPage, activeLayer, initialConfig.defaultLayer, items, formatFilter, localPool]);
+  }, [hasMatchingPagedResult, pagedResult, isLoadingPage, localPool, currentPage]);
 
   const fallbackTotalPages = Math.max(1, Math.ceil(localPool.length / ITEMS_PER_PAGE));
-  const effectiveLastPage = pagedResult ? pagedResult.lastPage : fallbackTotalPages;
-  const effectiveHasNext = pagedResult
-    ? pagedResult.hasNextPage
-    : currentPage < fallbackTotalPages;
-  const effectiveTotalCount = pagedResult?.total ?? localPool.length;
+  const effectiveLastPage =
+    hasMatchingPagedResult && pagedResult ? pagedResult.lastPage : fallbackTotalPages;
+  const effectiveHasNext =
+    hasMatchingPagedResult && pagedResult
+      ? pagedResult.hasNextPage
+      : currentPage < fallbackTotalPages;
 
   const fallbackNewEpisodes = useMemo(() => {
     if (formatFilter === 'Movie') return [];
@@ -279,7 +265,7 @@ export function SeeAllModal({
       ref={scrollContainerRef}
       role="dialog"
       aria-modal="true"
-      aria-label={`${title} full catalog`}
+      aria-label={`${title} catalog`}
       className="fixed inset-0 z-50 bg-[#0b0b0f] text-white overflow-y-auto pb-20 [-webkit-overflow-scrolling:touch]"
     >
       {/* Sticky Top Header */}
@@ -300,8 +286,12 @@ export function SeeAllModal({
                 {title}
               </h2>
               <p className="text-[11px] sm:text-xs text-zinc-400 tabular-nums truncate">
-                Page {currentPage} of {effectiveLastPage.toLocaleString()} ·{' '}
-                {effectiveTotalCount.toLocaleString()} AniList titles
+                Page {currentPage} ·{' '}
+                {formatFilter === 'Movie'
+                  ? 'Movies'
+                  : formatFilter === 'Series'
+                    ? 'Series'
+                    : 'All Anime'}
               </p>
             </div>
           </div>
@@ -369,7 +359,7 @@ export function SeeAllModal({
       </div>
 
       <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-4 space-y-7">
-        {/* Layered Shelves Highlight on Page 1 when in All Layers view */}
+        {/* Layered Shelves Highlight on Page 1 only when in All Layers view */}
         {activeLayer === 'overview' && currentPage === 1 && (
           <div className="space-y-6">
             {isLoadingShowcase && !showcase && localPool.length === 0 ? (
@@ -448,12 +438,12 @@ export function SeeAllModal({
           </div>
         )}
 
-        {/* Paginated Directory Grid */}
+        {/* Paginated Directory Grid (Strictly 8 anime per page) */}
         <section ref={gridAnchorRef} className="space-y-4 scroll-mt-28">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-display text-base sm:text-lg font-extrabold text-white">
               {activeLayer === 'overview'
-                ? 'Full Directory'
+                ? 'Browse Directory'
                 : activeLayer === 'new-episodes'
                   ? 'New Episodes'
                   : activeLayer === 'recently-added'
@@ -476,9 +466,9 @@ export function SeeAllModal({
             )}
           </div>
 
-          {isLoadingPage && displayItems.length === 0 ? (
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 md:gap-4">
-              {Array.from({ length: 12 }).map((_, idx) => (
+          {isLoadingPage ? (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:gap-4">
+              {Array.from({ length: ITEMS_PER_PAGE }).map((_, idx) => (
                 <div key={idx} className="space-y-2 animate-pulse">
                   <div className="aspect-[2/3] rounded-[10px] bg-[#141519] border border-zinc-800/60" />
                   <div className="h-3.5 w-3/4 rounded bg-[#18191e]" />
@@ -489,7 +479,7 @@ export function SeeAllModal({
           ) : (
             <div
               id="seeAllGrid"
-              className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 md:gap-4 grid-optimize"
+              className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:gap-4 grid-optimize"
             >
               {displayItems.map((item) => (
                 <AnimeCard key={item.id} item={item} onSelect={onSelectTitle} />
@@ -502,7 +492,6 @@ export function SeeAllModal({
             lastPage={effectiveLastPage}
             hasNextPage={effectiveHasNext}
             isLoading={isLoadingPage}
-            totalLabel={`${effectiveTotalCount.toLocaleString()} titles`}
             onPageChange={handlePageChange}
           />
         </section>

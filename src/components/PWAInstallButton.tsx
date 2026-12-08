@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '@/src/hooks/usePWAInstall';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 import { isWebBrowserEnvironment } from '@/src/utils/platform';
 
 interface PWAInstallButtonProps {
@@ -195,7 +196,7 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 3500);
     try {
-      const res = await fetch(`/api/health?t=${Date.now()}`, {
+      const res = await fetch(resolveApiUrl(`/api/health?t=${Date.now()}`), {
         cache: 'no-store',
         signal: controller.signal,
       });

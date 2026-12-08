@@ -39,6 +39,7 @@ import { ServersSettingsView } from '@/src/components/ServersSettingsView';
 import { BURG_LOGO_SRC } from '@/src/components/SplashScreen';
 import { SubtitleSettingsView } from '@/src/components/SubtitleSettingsView';
 import { isCurrentUserDeveloperAdmin, isDeveloperGoogleUser } from '@/src/firebase';
+import { resolveApiUrl } from '@/src/utils/apiUrl';
 import {
   CURRENT_APP_VERSION,
   DEFAULT_APP_UPDATE_CONFIG,
@@ -827,7 +828,7 @@ export function SettingsView({
     setIsSendingFeedback(true);
     try {
       const { cleanSubject } = buildFeedbackTextBundle();
-      const res = await fetch('/api/feedback', {
+      const res = await fetch(resolveApiUrl('/api/feedback'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2278,7 +2279,7 @@ export function SettingsView({
                           setIsGeneratingTvCode(true);
                           try {
                             const payload = buildCurrentBackupPayload();
-                            const res = await fetch('/api/tv-link', {
+                            const res = await fetch(resolveApiUrl('/api/tv-link'), {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ payload }),
@@ -2377,7 +2378,7 @@ export function SettingsView({
                         setTvPairStatus(null);
                         setIsApplyingTvCode(true);
                         try {
-                          const res = await fetch(`/api/tv-link/${encodeURIComponent(clean)}`);
+                          const res = await fetch(resolveApiUrl(`/api/tv-link/${encodeURIComponent(clean)}`));
                           const json = (await res.json().catch(() => null)) as {
                             ok?: boolean;
                             payload?: unknown;
@@ -2457,8 +2458,8 @@ export function SettingsView({
                   <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800/80">
                     <div>
                       <p className="text-[13px] font-semibold text-white">Catalog Cache</p>
-                      <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
-                        {catalogCount.toLocaleString()} titles cached
+                      <p className="text-[11px] text-zinc-400 mt-0.5">
+                        AniList &amp; local poster cache active
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
