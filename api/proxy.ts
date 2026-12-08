@@ -29,7 +29,7 @@ function setCorsHeaders(res: ProxyRes) {
 
 function normalizeProxyTarget(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
-  if (/^http:\/\/burgani\.vercel\.app(?:[/?#:].*)?$/i.test(trimmed)) {
+  if (/^http:\/\/(?:burg-two|burgani)\.vercel\.app(?:[/?#:].*)?$/i.test(trimmed)) {
     return trimmed.replace(/^http:\/\//i, 'https://');
   }
   return trimmed;

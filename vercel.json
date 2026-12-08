@@ -12,6 +12,7 @@
     }
   },
   "rewrites": [
+    { "source": "/api/(?!proxy(?:/|$|\\?))(.*)", "destination": "/api/[...path]?__burg_route=/api/$1" },
     { "source": "/auth/(.*)", "destination": "/api/[...path]?__burg_route=/auth/$1" },
     { "source": "/stream/(.*)", "destination": "/api/[...path]?__burg_route=/stream/$1" },
     { "source": "/watch/(.*)", "destination": "/api/[...path]?__burg_route=/watch/$1" },

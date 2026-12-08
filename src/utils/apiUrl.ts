@@ -1,6 +1,6 @@
 import { isApkAppEnvironment } from '@/src/utils/platform';
 
-export const DEFAULT_VERCEL_API_ORIGIN = 'https://burgani.vercel.app';
+export const DEFAULT_VERCEL_API_ORIGIN = 'https://burg-two.vercel.app';
 
 export function normalizeHttpsOrigin(raw?: string | null): string {
   const trimmed = String(raw || '')
@@ -30,20 +30,22 @@ export function upgradeInsecureAppUrl(rawUrl: string): string {
     try {
       return new URL(getVercelApiOrigin()).host.toLowerCase();
     } catch {
-      return 'burgani.vercel.app';
+      return 'burg-two.vercel.app';
     }
   })();
 
-  if (/^http:\/\/burgani\.vercel\.app(?:[/?#:].*)?$/i.test(trimmed)) {
+  if (/^http:\/\/(?:burg-two|burgani)\.vercel\.app(?:[/?#:].*)?$/i.test(trimmed)) {
     return trimmed.replace(/^http:\/\//i, 'https://');
   }
 
   try {
     const parsed = new URL(trimmed);
+    const parsedHost = parsed.host.toLowerCase();
     if (
       parsed.protocol === 'http:' &&
-      (parsed.host.toLowerCase() === vercelHost ||
-        parsed.host.toLowerCase() === 'burgani.vercel.app')
+      (parsedHost === vercelHost ||
+        parsedHost === 'burg-two.vercel.app' ||
+        parsedHost === 'burgani.vercel.app')
     ) {
       parsed.protocol = 'https:';
       return parsed.toString();

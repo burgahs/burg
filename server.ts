@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import { buildUniversalApk } from './src/server/apkBuilder.ts';
@@ -88,7 +88,7 @@ function getAppBaseUrl(req: Request): string {
     .split(',')[0]
     .trim();
   if (hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)) {
-    const scheme = /burgani\.vercel\.app$/i.test(hostHeader) || /\.vercel\.app$/i.test(hostHeader)
+    const scheme = /(?:burg-two|burgani)\.vercel\.app$/i.test(hostHeader) || /\.vercel\.app$/i.test(hostHeader)
       ? 'https'
       : rawProto || 'https';
     return `${scheme}://${hostHeader}`;
@@ -348,7 +348,8 @@ async function buildExpressApp(): Promise<express.Express> {
             oHost.endsWith('.vercel.app') ||
             oHost.endsWith('.run.app') ||
             parsedOrigin.protocol === 'capacitor:' ||
-            parsedOrigin.protocol === 'ionic:'
+            parsedOrigin.protocol === 'ionic:' ||
+            parsedOrigin.protocol === 'app:'
           ) {
             trustedOrigin = true;
           }
@@ -5689,14 +5690,39 @@ async function buildExpressApp(): Promise<express.Express> {
 
   const getAnivexaWorker = () => {
     if (!anivexaWorkerPromise) {
-      anivexaWorkerPromise = import('./anivexa-api/index.js').then((mod) => mod.default);
+      anivexaWorkerPromise = (async () => {
+        try {
+          const mod = await import('./anivexa-api/index.js');
+          if (mod?.default) return mod.default;
+        } catch {
+          // Fallback for Vercel serverless lambda directory layout
+        }
+        try {
+          const absUrl = pathToFileURL(path.resolve(process.cwd(), 'anivexa-api/index.js')).href;
+          const mod = await import(/* @vite-ignore */ absUrl);
+          return mod?.default || null;
+        } catch {
+          return null;
+        }
+      })();
     }
     return anivexaWorkerPromise;
   };
 
   const getAnivexaWreq = () => {
     if (!anivexaWreqPromise) {
-      anivexaWreqPromise = import('./anivexa-api/core/wreq.js').catch(() => null);
+      anivexaWreqPromise = (async () => {
+        try {
+          return await import('./anivexa-api/core/wreq.js');
+        } catch {
+          try {
+            const absUrl = pathToFileURL(path.resolve(process.cwd(), 'anivexa-api/core/wreq.js')).href;
+            return await import(/* @vite-ignore */ absUrl);
+          } catch {
+            return null;
+          }
+        }
+      })();
     }
     return anivexaWreqPromise;
   };
@@ -5711,7 +5737,7 @@ async function buildExpressApp(): Promise<express.Express> {
   const isSafePublicHttpUrl = (rawUrl: string): URL | null => {
     try {
       let cleaned = String(rawUrl || '').trim();
-      if (/^http:\/\/burgani\.vercel\.app(?:[/?#:].*)?$/i.test(cleaned)) {
+      if (/^http:\/\/(?:burg-two|burgani)\.vercel\.app(?:[/?#:].*)?$/i.test(cleaned)) {
         cleaned = cleaned.replace(/^http:\/\//i, 'https://');
       }
       const parsed = new URL(cleaned);
@@ -7470,14 +7496,19 @@ async function buildExpressApp(): Promise<express.Express> {
   const delegateToAnivexa = async (req: Request, res: Response, overridePath?: string) => {
     try {
       const worker = await getAnivexaWorker();
+      if (!worker) {
+        res.status(503).json({ error: 'Anivexa upstream backend is unavailable' });
+        return;
+      }
       const base = getAppBaseUrl(req);
       const rawFull = req.originalUrl || req.url;
       const queryIdx = rawFull.indexOf('?');
       const querySuffix = queryIdx >= 0 ? rawFull.slice(queryIdx) : '';
-      const targetPath = overridePath ? `${overridePath}${querySuffix}` : rawFull;
+      const defaultPath = rawFull.split('?')[0].replace(/^\/api(?=\/|$)/i, '') || '/';
+      const targetPath = overridePath ? `${overridePath}${querySuffix}` : `${defaultPath}${querySuffix}`;
       const requestUrl = `${base}${targetPath}`;
       const webReq = new Request(requestUrl, {
-        method: req.method,
+        method: req.method === 'HEAD' ? 'GET' : req.method,
         headers: {
           Accept: String(req.headers.accept || 'application/json'),
           'User-Agent': String(req.headers['user-agent'] || ANIVEXA_UA),
@@ -7490,6 +7521,9 @@ async function buildExpressApp(): Promise<express.Express> {
           res.setHeader(key, value);
         }
       });
+      if (!res.getHeader('Access-Control-Allow-Origin')) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
       const buf = Buffer.from(await response.arrayBuffer());
       res.send(buf);
     } catch (err) {
@@ -7497,12 +7531,18 @@ async function buildExpressApp(): Promise<express.Express> {
     }
   };
 
-  app.get('/map/:anilistId', (req: Request, res: Response) => {
-    void delegateToAnivexa(req, res);
+  app.get(['/map/:anilistId', '/api/map/:anilistId'], (req: Request, res: Response) => {
+    void delegateToAnivexa(req, res, `/map/${String(req.params.anilistId || '').trim()}`);
   });
 
-  app.get(/^\/episodes\/.+/, (req: Request, res: Response) => {
-    void delegateToAnivexa(req, res);
+  app.get([/^\/episodes\/.+/, /^\/api\/episodes\/.+/], (req: Request, res: Response) => {
+    const stripped = (req.path || '').replace(/^\/api(?=\/|$)/i, '');
+    void delegateToAnivexa(req, res, stripped);
+  });
+
+  app.get(['/api/anivexa', /^\/api\/anivexa\/.*$/], (req: Request, res: Response) => {
+    const stripped = (req.path || '').replace(/^\/api\/anivexa(?=\/|$)/i, '') || '/';
+    void delegateToAnivexa(req, res, stripped);
   });
 
   app.get('/watch/:provider/:anilistId/:audio/:ep', (req: Request, res: Response) => {
@@ -7514,7 +7554,7 @@ async function buildExpressApp(): Promise<express.Express> {
     void delegateToAnivexa(req, res, `/watch/${provider}/${anilistId}/${audio}/${normalizedEp}`);
   });
 
-  app.get('/stream/reanime/:id/:audio/:ep', async (req: Request, res: Response) => {
+  app.get(['/stream/reanime/:id/:audio/:ep', '/api/stream/reanime/:id/:audio/:ep'], async (req: Request, res: Response) => {
     if (req.query.raw === '1') {
       void delegateToAnivexa(req, res);
       return;
@@ -7579,24 +7619,24 @@ async function buildExpressApp(): Promise<express.Express> {
     res.redirect(302, videoUrl);
   };
 
-  app.get('/stream/hianime/:id/:audio/:ep', (req: Request, res: Response) => {
+  app.get(['/stream/hianime/:id/:audio/:ep', '/api/stream/hianime/:id/:audio/:ep'], (req: Request, res: Response) => {
     void handleServerStreamRoute(req, res, 'hianime-server', 'BURG Server 2');
   });
 
-  app.get('/stream/anipm/:id/:audio/:ep', (req: Request, res: Response) => {
+  app.get(['/stream/anipm/:id/:audio/:ep', '/api/stream/anipm/:id/:audio/:ep'], (req: Request, res: Response) => {
     void handleServerStreamRoute(req, res, 'anipm-server', 'BURG Server 3');
   });
 
-  app.get('/stream/animeembed/:id/:audio/:ep', (req: Request, res: Response) => {
+  app.get(['/stream/animeembed/:id/:audio/:ep', '/api/stream/animeembed/:id/:audio/:ep'], (req: Request, res: Response) => {
     void handleServerStreamRoute(req, res, 'animeembed-server', 'BURG Server 4');
   });
 
-  app.get('/stream/aniembedse/:id/:audio/:ep', (req: Request, res: Response) => {
+  app.get(['/stream/aniembedse/:id/:audio/:ep', '/api/stream/aniembedse/:id/:audio/:ep'], (req: Request, res: Response) => {
     void handleServerStreamRoute(req, res, 'aniembed-se-server', 'BURG Server 5');
   });
 
-  app.get('/captcha/mkissa', (req: Request, res: Response) => {
-    void delegateToAnivexa(req, res);
+  app.get(['/captcha/mkissa', '/api/captcha/mkissa'], (req: Request, res: Response) => {
+    void delegateToAnivexa(req, res, '/captcha/mkissa');
   });
 
   app.get('/api/app-update', (req: Request, res: Response) => {
@@ -8056,6 +8096,97 @@ async function buildExpressApp(): Promise<express.Express> {
     res.json(result.payload);
   };
 
+  const ANIVEXA_DIRECT_PROVIDERS = new Set([
+    'mkissa',
+    'reanime',
+    'anikoto',
+    'animegg',
+    'animenosub',
+    'anizone',
+    'aniwaves',
+    'senshi',
+    'kaa',
+    'animedunya',
+    'animeonsen',
+    'anipm',
+  ]);
+
+  const handleMultiSegmentApiWatch = async (
+    req: Request,
+    res: Response,
+    rawProvider: string,
+    rawAnilistId: string,
+    rawAudio?: string,
+    rawEp?: string
+  ) => {
+    const provider = String(rawProvider || '').trim().toLowerCase();
+    const anilistId = String(rawAnilistId || '').trim();
+    const audio = String(rawAudio || req.query.audio || 'sub')
+      .trim()
+      .toLowerCase()
+      .includes('dub')
+      ? 'dub'
+      : 'sub';
+    const epFallback = String(req.query.episode || req.query.ep || '1')
+      .trim()
+      .replace(/^[^\d]*(\d+).*$/, '$1') || '1';
+    const epToken = String(rawEp || epFallback).trim();
+
+    if (ANIVEXA_DIRECT_PROVIDERS.has(provider) && /^\d+$/.test(anilistId)) {
+      const normalizedEp = /^\d+$/.test(epToken) ? `${provider}-${epToken}` : epToken;
+      void delegateToAnivexa(req, res, `/watch/${provider}/${anilistId}/${audio}/${normalizedEp}`);
+      return;
+    }
+
+    const resolved = resolveDedicatedServerParam(provider);
+    if (!resolved) {
+      void delegateToAnivexa(
+        req,
+        res,
+        `/watch/${provider}/${anilistId}/${audio}/${epToken}`
+      );
+      return;
+    }
+
+    const epNum = Math.max(
+      1,
+      Number.parseInt(epToken.replace(/^[^\d]*(\d+).*$/, '$1'), 10) || 1
+    );
+    const result = await resolveStreamPayload(req, {
+      animeId: anilistId,
+      episode: epNum,
+      audio,
+      server: resolved,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result.payload);
+  };
+
+  app.get('/api/watch/:provider/:anilistId/:audio/:ep', (req: Request, res: Response) => {
+    void handleMultiSegmentApiWatch(
+      req,
+      res,
+      req.params.provider,
+      req.params.anilistId,
+      req.params.audio,
+      req.params.ep
+    );
+  });
+  app.get('/api/watch/:provider/:anilistId/:audio', (req: Request, res: Response) => {
+    void handleMultiSegmentApiWatch(
+      req,
+      res,
+      req.params.provider,
+      req.params.anilistId,
+      req.params.audio
+    );
+  });
+  app.get('/api/watch/:provider/:anilistId', (req: Request, res: Response) => {
+    void handleMultiSegmentApiWatch(req, res, req.params.provider, req.params.anilistId);
+  });
   app.get('/api/watch/reanime', (req: Request, res: Response) => {
     void handleDedicatedWatchRequest(req, res, 'reanime-server');
   });
@@ -8793,6 +8924,11 @@ async function buildExpressApp(): Promise<express.Express> {
       return;
     }
     res.json({ ok: true, status: result.status });
+  });
+
+  app.all(/^\/api(?:\/.*)?$/, (req: Request, res: Response) => {
+    const stripped = (req.path || '').replace(/^\/api(?=\/|$)/i, '') || '/';
+    void delegateToAnivexa(req, res, stripped);
   });
 
   return app;
